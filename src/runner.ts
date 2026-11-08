@@ -10,6 +10,7 @@ import {
   headCommit,
   isClean,
   isValidBranchName,
+  tryGit,
   worktrees,
 } from './git';
 import { AGENT_LABEL, RunnerSettings, Task } from './types';
@@ -25,7 +26,7 @@ export interface RunResult {
 
 /** Campos da tarefa que o runner atualiza durante a execução. */
 export type TaskPatch = Partial<
-  Pick<Task, 'branch' | 'cwd' | 'worktreePath' | 'startCommit'>
+  Pick<Task, 'branch' | 'createBranch' | 'baseRef' | 'autoNamedBranch' | 'cwd' | 'worktreePath' | 'startCommit'>
 >;
 
 export function slugify(text: string, max = 40): string {
@@ -89,6 +90,8 @@ export class TaskRun {
     private readonly settings: RunnerSettings,
     private readonly log: (text: string) => void,
     private readonly patch: (p: TaskPatch) => void,
+    /** Branches já usadas por outras tarefas ativas do mesmo repositório (para nomes automáticos únicos). */
+    private readonly reserved: () => Set<string> = () => new Set(),
   ) {}
 
   cancel(): void {
@@ -125,6 +128,7 @@ export class TaskRun {
         `[agent-tasks] ${new Date().toLocaleString()} — ${AGENT_LABEL[t.agent]}\n` +
           `[agent-tasks] Tarefa: ${t.title}\n`,
       );
+      await this.resolveBranch();
       const { cwd, worktreePath, fresh } = await this.prepareWorkspace();
       const startCommit = (await headCommit(cwd)) ?? t.startCommit;
       this.patch({ cwd, worktreePath, startCommit });
@@ -191,8 +195,77 @@ export class TaskRun {
     }
   }
 
+  private async refExists(ref: string): Promise<boolean> {
+    return (await tryGit(this.task.repoRoot, ['show-ref', '--verify', '--quiet', ref])) !== undefined;
+  }
+
+  /**
+   * Converte o pedido (branch nova/existente, nome opcional, base) na branch efetiva neste repositório.
+   * Tarefas cadastradas no DevBrain não conhecem as branches locais, então isso acontece só na hora de executar.
+   */
+  private async resolveBranch(): Promise<void> {
+    const t = this.task;
+    const root = t.repoRoot;
+    const requested = (t.requestedBranch ?? '').trim();
+
+    if (t.branchMode === 'existing') {
+      if (!requested) {
+        throw new Error('Nenhuma branch informada.');
+      }
+      if (await branchExists(root, requested)) {
+        this.patch({ branch: requested, createBranch: false, baseRef: undefined, autoNamedBranch: false });
+        return;
+      }
+      // Só no remoto: cria a local rastreando a remota ("origin/x" ou "x" com origin/x).
+      const remoteRef = (await this.refExists(`refs/remotes/${requested}`))
+        ? requested
+        : (await this.refExists(`refs/remotes/origin/${requested}`))
+          ? `origin/${requested}`
+          : undefined;
+      if (!remoteRef) {
+        throw new Error(`A branch "${requested}" não existe neste repositório nem no remoto (tente git fetch).`);
+      }
+      const local = remoteRef === requested ? requested.replace(/^[^/]+\//, '') : requested;
+      const exists = await branchExists(root, local);
+      this.patch({ branch: local, createBranch: !exists, baseRef: exists ? undefined : remoteRef, autoNamedBranch: false });
+      return;
+    }
+
+    // Branch nova: resolve a base.
+    let base = (t.baseBranch ?? '').trim();
+    if (base) {
+      if (!(await branchExists(root, base))) {
+        if (await this.refExists(`refs/remotes/origin/${base}`)) {
+          base = `origin/${base}`;
+        } else if ((await tryGit(root, ['rev-parse', '--verify', '--quiet', `${base}^{commit}`])) === undefined) {
+          throw new Error(`A branch base "${base}" não existe neste repositório.`);
+        }
+      }
+    } else {
+      base = (await currentBranch(root)) || 'HEAD';
+    }
+
+    if (requested) {
+      if (await branchExists(root, requested)) {
+        this.log(`[agent-tasks] A branch ${requested} já existe: a tarefa continua nela.\n`);
+        this.patch({ branch: requested, createBranch: false, baseRef: undefined, autoNamedBranch: false });
+      } else {
+        this.patch({ branch: requested, createBranch: true, baseRef: base, autoNamedBranch: false });
+      }
+      return;
+    }
+
+    const reserved = this.reserved();
+    const stem = `${this.settings.branchPrefix}${slugify(t.title)}`;
+    let name = stem;
+    for (let n = 2; (await branchExists(root, name)) || reserved.has(name); n++) {
+      name = `${stem}-${n}`;
+    }
+    this.patch({ branch: name, createBranch: true, baseRef: base, autoNamedBranch: true });
+  }
+
   private async renameBranch(cwd: string, wanted: string): Promise<void> {
-    const from = (await currentBranch(cwd)) ?? this.task.branch;
+    const from = (await currentBranch(cwd)) ?? this.task.branch!;
     if (wanted === from) {
       return;
     }
@@ -223,7 +296,7 @@ export class TaskRun {
   private async prepareWorkspace(): Promise<{ cwd: string; worktreePath?: string; fresh: boolean }> {
     const t = this.task;
     const root = t.repoRoot;
-    const branch = t.branch;
+    const branch = t.branch!;
 
     // Re-execução: reaproveita o worktree se ainda estiver na branch.
     if (t.cwd && fs.existsSync(t.cwd) && (await currentBranch(t.cwd)) === branch) {
@@ -313,11 +386,21 @@ export class TaskRun {
         `- O nome "${t.branch}" é provisório. Não renomeie a branch você mesmo: na ÚLTIMA linha da sua resposta escreva \`BRANCH: <nome>\` com um nome curto e descritivo seguindo as convenções do repositório (ex.: feat/..., fix/...). A extensão faz o rename.`,
       );
     }
+    const files = t.attachments.filter((a) => a.path);
+    const attachmentLines = files.length
+      ? [
+          '',
+          '## Anexos',
+          'O usuário anexou estes arquivos às instruções. Leia todos antes de começar (imagens: abra e analise):',
+          ...files.map((a) => `- ${a.path} (${a.mimeType.startsWith('image/') ? 'imagem' : a.mimeType})`),
+        ]
+      : [];
     return [
       s.promptPreamble.trim(),
       `# Tarefa: ${t.title}`,
       '',
       t.prompt.trim(),
+      ...attachmentLines,
       '',
       '---',
       'Contexto da execução (gerado pela extensão Agent Tasks):',
@@ -341,6 +424,9 @@ export class TaskRun {
       if (commonDir && !commonDir.startsWith(cwd)) {
         args.push('--add-dir', commonDir);
       }
+      for (const dir of new Set(t.attachments.filter((a) => a.path).map((a) => path.dirname(a.path!)))) {
+        args.push('--add-dir', dir);
+      }
       args.push(...s.claude.extraArgs);
     } else {
       cmd = s.codex.command;
@@ -360,7 +446,12 @@ export class TaskRun {
           args.push('--add-dir', commonDir);
         }
       }
-      args.push(...s.codex.extraArgs, '-');
+      args.push(...s.codex.extraArgs);
+      // Sem prompt posicional o codex lê do stdin. As imagens vão por último: --image aceita vários valores.
+      const images = t.attachments.filter((a) => a.path && /^image\/(png|jpeg|gif|webp)$/.test(a.mimeType));
+      if (images.length) {
+        args.push('--image', ...images.map((a) => a.path!));
+      }
     }
 
     const spawnSpec = resolveSpawn(cmd, args);

@@ -1,10 +1,12 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { branchExists, currentBranch, isValidBranchName, listBranches, repoRoot } from './git';
-import { TaskQueue } from './queue';
-import { slugify } from './runner';
-import { AgentId, Task } from './types';
+import { currentBranch, isValidBranchName, listBranches } from './git';
+import { workspaceRepoRoots } from './projects';
+import { TaskQueueApi } from './queueApi';
+import { AgentId } from './types';
 import { mediaRoot, page } from './webviewHtml';
+
+const LIMITS = { maxFiles: 10, maxFileBytes: 10 * 1024 * 1024, maxTotalBytes: 25 * 1024 * 1024 };
 
 interface RepoInfo {
   root: string;
@@ -12,6 +14,8 @@ interface RepoInfo {
   current?: string;
   local: string[];
   remote: string[];
+  /** Projeto do DevBrain associado (modo DevBrain). */
+  project?: string;
 }
 
 interface SubmitMsg {
@@ -26,20 +30,15 @@ interface SubmitMsg {
   base: string;
   existing: string;
   useWorktree: boolean;
+  attachments: { name: string; mimeType: string; data: string }[];
 }
 
-async function workspaceRepos(): Promise<RepoInfo[]> {
-  const roots = new Set<string>();
-  for (const f of vscode.workspace.workspaceFolders ?? []) {
-    const r = await repoRoot(f.uri.fsPath);
-    if (r) {
-      roots.add(r);
-    }
-  }
+async function workspaceRepos(queue: TaskQueueApi): Promise<RepoInfo[]> {
+  const projectOf = new Map((queue.connection().projects ?? []).map((p) => [p.repoRoot, p.slug]));
   const repos: RepoInfo[] = [];
-  for (const root of roots) {
+  for (const root of await workspaceRepoRoots()) {
     const { local, remote } = await listBranches(root);
-    repos.push({ root, name: path.basename(root), current: await currentBranch(root), local, remote });
+    repos.push({ root, name: path.basename(root), current: await currentBranch(root), local, remote, project: projectOf.get(root) });
   }
   return repos;
 }
@@ -47,12 +46,13 @@ async function workspaceRepos(): Promise<RepoInfo[]> {
 export class NewTaskPanel {
   private static current?: NewTaskPanel;
 
-  static async show(ctx: vscode.ExtensionContext, queue: TaskQueue): Promise<void> {
+  static async show(ctx: vscode.ExtensionContext, queue: TaskQueueApi): Promise<void> {
     if (NewTaskPanel.current) {
       NewTaskPanel.current.panel.reveal();
       return;
     }
-    const repos = await workspaceRepos();
+    await queue.refresh();
+    const repos = await workspaceRepos(queue);
     if (repos.length === 0) {
       void vscode.window.showWarningMessage('Agent Tasks: abra uma pasta que seja um repositório git.');
       return;
@@ -65,7 +65,7 @@ export class NewTaskPanel {
 
   private constructor(
     ctx: vscode.ExtensionContext,
-    private readonly queue: TaskQueue,
+    private readonly queue: TaskQueueApi,
     private repos: RepoInfo[],
   ) {
     this.extUri = ctx.extensionUri;
@@ -87,9 +87,13 @@ export class NewTaskPanel {
   private async onMessage(m: { type: string }): Promise<void> {
     if (m.type === 'ready') {
       const cfg = vscode.workspace.getConfiguration('agentTasks');
+      const conn = this.queue.connection();
       this.post({
         type: 'init',
         repos: this.repos,
+        mode: conn.mode,
+        devbrainUrl: conn.url,
+        limits: LIMITS,
         defaults: {
           agent: cfg.get('defaultAgent', 'claude'),
           useWorktree: cfg.get('useWorktree', true),
@@ -97,20 +101,22 @@ export class NewTaskPanel {
         },
       });
     } else if (m.type === 'refresh') {
-      this.repos = await workspaceRepos();
+      this.repos = await workspaceRepos(this.queue);
+      this.post({ type: 'repos', repos: this.repos });
+    } else if (m.type === 'linkProject') {
+      await vscode.commands.executeCommand('agentTasks.linkProject');
+      await this.queue.refresh();
+      this.repos = await workspaceRepos(this.queue);
       this.post({ type: 'repos', repos: this.repos });
     } else if (m.type === 'submit') {
+      const msg = m as SubmitMsg;
       try {
-        const task = await this.buildTask(m as SubmitMsg);
-        this.queue.add(task);
-        this.queue.pump();
-        const pos = this.queue.all().filter((t) => t.status === 'queued').indexOf(task) + 1;
-        void vscode.window.showInformationMessage(
-          pos > 0
-            ? `Tarefa "${task.title}" adicionada à fila (posição ${pos}) na branch ${task.branch}.`
-            : `Tarefa "${task.title}" iniciada na branch ${task.branch}.`,
-        );
-        if ((m as SubmitMsg).keepOpen) {
+        const input = await this.buildInput(msg);
+        this.post({ type: 'busy', busy: true });
+        const task = await this.queue.create(input);
+        const where = task.remote ? ' no DevBrain' : '';
+        void vscode.window.showInformationMessage(`Tarefa "${task.title}" adicionada à fila${where}.`);
+        if (msg.keepOpen) {
           this.post({ type: 'reset' });
         } else {
           this.panel.dispose();
@@ -121,7 +127,7 @@ export class NewTaskPanel {
     }
   }
 
-  private async buildTask(m: SubmitMsg): Promise<Task> {
+  private async buildInput(m: SubmitMsg) {
     const title = m.title.trim();
     const prompt = m.prompt.trim();
     if (!title) {
@@ -134,63 +140,51 @@ export class NewTaskPanel {
     if (!repo) {
       throw new Error('Repositório inválido.');
     }
-    const id = this.queue.newId();
-    const prefix = vscode.workspace.getConfiguration('agentTasks').get('branchPrefix', 'ai/');
-    let branch: string;
-    let createBranch = false;
-    let baseRef: string | undefined;
-    let autoNamedBranch = false;
+    if (this.queue.connection().mode === 'devbrain' && !repo.project) {
+      throw new Error(`O repositório ${repo.name} não está associado a um projeto do DevBrain.`);
+    }
 
-    if (m.branchMode === 'existing') {
-      if (!m.existing) {
-        throw new Error('Escolha uma branch.');
+    const branch = (m.branchMode === 'existing' ? m.existing : m.newBranch).trim();
+    if (m.branchMode === 'existing' && !branch) {
+      throw new Error('Escolha uma branch.');
+    }
+    if (m.branchMode === 'new' && branch) {
+      if (!(await isValidBranchName(repo.root, branch))) {
+        throw new Error(`"${branch}" não é um nome de branch válido.`);
       }
-      if (repo.remote.includes(m.existing) && !repo.local.includes(m.existing)) {
-        // Branch remota: trabalha numa local com o mesmo nome, rastreando a remota.
-        branch = m.existing.replace(/^[^/]+\//, '');
-        if (!(await branchExists(repo.root, branch))) {
-          createBranch = true;
-          baseRef = m.existing;
-        }
-      } else {
-        branch = m.existing;
-      }
-    } else {
-      createBranch = true;
-      baseRef = m.base || repo.current || 'HEAD';
-      const reserved = this.queue.reservedBranches(repo.root);
-      if (m.newBranch.trim()) {
-        branch = m.newBranch.trim();
-        if (!(await isValidBranchName(repo.root, branch))) {
-          throw new Error(`"${branch}" não é um nome de branch válido.`);
-        }
-        if ((await branchExists(repo.root, branch)) || reserved.has(branch)) {
-          throw new Error(`A branch "${branch}" já existe. Use "Branch existente" ou escolha outro nome.`);
-        }
-      } else {
-        autoNamedBranch = true;
-        const stem = `${prefix}${slugify(title)}`;
-        branch = stem;
-        for (let n = 2; (await branchExists(repo.root, branch)) || reserved.has(branch); n++) {
-          branch = `${stem}-${n}`;
-        }
+      if (repo.local.includes(branch)) {
+        throw new Error(`A branch "${branch}" já existe. Use "Branch existente" ou escolha outro nome.`);
       }
     }
 
+    const attachments = (m.attachments ?? []).map((a) => ({
+      name: a.name,
+      mimeType: a.mimeType || 'application/octet-stream',
+      data: Buffer.from(a.data, 'base64'),
+    }));
+    const total = attachments.reduce((sum, a) => sum + a.data.length, 0);
+    if (attachments.length > LIMITS.maxFiles) {
+      throw new Error(`Máximo de ${LIMITS.maxFiles} anexos.`);
+    }
+    const big = attachments.find((a) => a.data.length > LIMITS.maxFileBytes);
+    if (big) {
+      throw new Error(`"${big.name}" passa de 10 MB.`);
+    }
+    if (total > LIMITS.maxTotalBytes) {
+      throw new Error('Os anexos somam mais de 25 MB.');
+    }
+
     return {
-      id,
       title,
       prompt,
-      agent: m.agent === 'codex' ? 'codex' : 'claude',
+      agent: (m.agent === 'codex' ? 'codex' : 'claude') as AgentId,
       repoRoot: repo.root,
+      project: repo.project,
+      branchMode: m.branchMode,
       branch,
-      createBranch,
-      baseRef,
-      autoNamedBranch,
+      baseBranch: m.branchMode === 'new' ? m.base : '',
       useWorktree: !!m.useWorktree,
-      status: 'queued',
-      createdAt: Date.now(),
-      logPath: this.queue.logPathFor(id),
+      attachments,
     };
   }
 
@@ -222,7 +216,24 @@ const FORM_CSS = /* css */ `
   .branch-preview .icon { vertical-align: -2px; margin-right: 4px; }
   .branch-preview code { font-family: var(--font-mono); color: var(--foreground); background: var(--muted); padding: 1px 6px; border-radius: 4px; word-break: break-all; }
   .footer-hint { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted-foreground); margin-right: auto; }
-  @media (max-width: 560px) { .field-row, .choice-grid { grid-template-columns: 1fr; } .footer-hint { display: none; } }
+  .drop { display: grid; justify-items: center; gap: 4px; padding: 18px 16px; text-align: center; border: 1px dashed var(--border); border-radius: var(--radius-lg); background: color-mix(in oklch, var(--muted) 25%, transparent); color: var(--muted-foreground); font-size: 13px; transition: border-color .15s, background .15s; }
+  .drop.over { border-color: var(--ring); background: color-mix(in oklch, var(--muted) 70%, transparent); }
+  .drop .link { background: none; border: 0; padding: 0; font: inherit; color: var(--foreground); font-weight: 500; cursor: pointer; }
+  .drop .link:hover { text-decoration: underline; text-underline-offset: 4px; }
+  .drop .small { font-size: 12px; }
+  .files { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0; padding: 0; list-style: none; }
+  .file { display: flex; align-items: center; gap: 10px; padding: 6px 4px 6px 6px; border: 1px solid var(--border); border-radius: var(--radius-lg); min-width: 0; }
+  .file img, .file .ph { width: 36px; height: 36px; border-radius: var(--radius-md); object-fit: cover; flex-shrink: 0; }
+  .file .ph { display: grid; place-content: center; background: var(--muted); color: var(--muted-foreground); }
+  .file .meta { min-width: 0; flex: 1; }
+  .file .name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file .size { font-size: 12px; color: var(--muted-foreground); }
+  .project-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--muted-foreground); }
+  .project-row .badge { font-size: 12px; }
+  .project-row .btn { margin-left: auto; }
+  .alert.warn { border-color: color-mix(in oklch, var(--warning) 40%, transparent); background: color-mix(in oklch, var(--warning) 8%, transparent); }
+  .alert.warn .icon { color: var(--warning); }
+  @media (max-width: 560px) { .field-row, .choice-grid, .files { grid-template-columns: 1fr; } .footer-hint { display: none; } }
 `;
 
 const FORM_BODY = /* html */ `
@@ -241,6 +252,8 @@ const FORM_BODY = /* html */ `
       <div class="select-wrap"><select class="select" id="repo"></select><span data-icon="chevronDown"></span></div>
     </div>
 
+    <div class="project-row" id="projectRow" hidden></div>
+
     <div class="field">
       <label class="label" for="title">Título</label>
       <input class="input" id="title" placeholder="Ex.: Adicionar paginação na lista de pedidos" autocomplete="off" autofocus>
@@ -253,6 +266,17 @@ const FORM_BODY = /* html */ `
       </div>
       <textarea class="textarea" id="prompt" placeholder="Descreva o que precisa ser feito: arquivos envolvidos, critérios de pronto, como testar..."></textarea>
       <p class="field-description">Seja específico. O agente roda sem ninguém acompanhando e não pode fazer perguntas.</p>
+    </div>
+
+    <div class="field">
+      <span class="label">Anexos <span class="optional">(opcional)</span></span>
+      <div class="drop" id="drop">
+        <span data-icon="paperclip"></span>
+        <div>Arraste arquivos, cole um print nas instruções (Ctrl+V) ou <button type="button" class="link" id="pick">escolha do computador</button></div>
+        <div class="small">Até 10 arquivos, 10 MB cada. O agente lê todos antes de começar.</div>
+        <input type="file" id="fileInput" multiple hidden>
+      </div>
+      <ul class="files" id="files"></ul>
     </div>
 
     <hr class="separator">
@@ -313,14 +337,14 @@ const FORM_BODY = /* html */ `
     <div class="card-footer">
       <span class="footer-hint"><span class="kbd">Ctrl</span><span class="kbd">Enter</span> adiciona</span>
       <button class="btn outline" type="button" id="addMore">Adicionar e criar outra</button>
-      <button class="btn" type="submit"><span data-icon="plus"></span>Adicionar à fila</button>
+      <button class="btn" type="submit" id="submitBtn"><span data-icon="plus"></span>Adicionar à fila</button>
     </div>
   </div>
 </form>
 `;
 
 const FORM_SCRIPT = /* js */ `
-  let repos = [], defaults = {}, agent = 'claude', mode = 'new';
+  let repos = [], defaults = {}, agent = 'claude', mode = 'new', queueMode = 'local', limits = {}, files = [];
 
   document.querySelectorAll('[data-icon]').forEach((el) => { el.outerHTML = icon(el.dataset.icon, el.dataset.cls || ''); });
   $('headIcon').innerHTML = icon('bot');
@@ -337,6 +361,69 @@ const FORM_SCRIPT = /* js */ `
   }
   document.querySelectorAll('[data-agent]').forEach((b) => b.addEventListener('click', () => setAgent(b.dataset.agent)));
   document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
+
+  function fmtBytes(n) { return n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+  function renderFiles() {
+    $('files').innerHTML = files.map((f, i) =>
+      '<li class="file">' + (f.preview ? '<img src="' + f.preview + '" alt="">' : '<span class="ph">' + icon('log', 'sm') + '</span>') +
+      '<div class="meta"><div class="name" title="' + esc(f.name) + '">' + esc(f.name) + '</div><div class="size">' + fmtBytes(f.size) + '</div></div>' +
+      '<button type="button" class="btn ghost icon-btn sm" data-remove="' + i + '" aria-label="Remover ' + esc(f.name) + '">' + icon('failed', 'sm') + '</button></li>').join('');
+  }
+  function readFile(file) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).split(',')[1] || '');
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(file);
+    });
+  }
+  async function addFiles(list) {
+    const incoming = [...list];
+    if (!incoming.length) return;
+    if (files.length + incoming.length > limits.maxFiles) return showError('Máximo de ' + limits.maxFiles + ' anexos.');
+    for (const file of incoming) {
+      if (file.size > limits.maxFileBytes) return showError('"' + file.name + '" passa de 10 MB.');
+    }
+    if ([...files, ...incoming].reduce((s, f) => s + f.size, 0) > limits.maxTotalBytes) return showError('Os anexos somam mais de 25 MB.');
+    showError('');
+    for (const file of incoming) {
+      let name = file.name;
+      if (!name || name === 'image.png') {
+        const ext = (file.type.split('/')[1] || 'png');
+        name = 'print-' + new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '') + '.' + ext;
+      }
+      const data = await readFile(file);
+      const isImg = /^image[/](png|jpeg|gif|webp)$/.test(file.type);
+      files.push({ name, mimeType: file.type || 'application/octet-stream', size: file.size, data, preview: isImg ? 'data:' + file.type + ';base64,' + data : '' });
+    }
+    renderFiles();
+  }
+  $('pick').addEventListener('click', () => $('fileInput').click());
+  $('fileInput').addEventListener('change', (e) => { addFiles(e.target.files); e.target.value = ''; });
+  $('drop').addEventListener('dragover', (e) => { e.preventDefault(); $('drop').classList.add('over'); });
+  $('drop').addEventListener('dragleave', () => $('drop').classList.remove('over'));
+  $('drop').addEventListener('drop', (e) => { e.preventDefault(); $('drop').classList.remove('over'); addFiles(e.dataTransfer.files); });
+  $('prompt').addEventListener('paste', (e) => {
+    const list = [...(e.clipboardData?.files || [])];
+    if (list.length) { e.preventDefault(); addFiles(list); }
+  });
+  $('files').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-remove]');
+    if (b) { files.splice(Number(b.dataset.remove), 1); renderFiles(); showError(''); }
+  });
+
+  function updateProject() {
+    const row = $('projectRow');
+    if (queueMode !== 'devbrain') { row.hidden = true; return; }
+    const r = currentRepo();
+    row.hidden = false;
+    row.className = r && r.project ? 'project-row' : 'alert warn';
+    row.innerHTML = r && r.project
+      ? icon('layers', 'sm') + 'Projeto no DevBrain <span class="badge outline mono">' + esc(r.project) + '</span><span>· a tarefa fica salva no servidor</span>'
+      : icon('alert', 'sm') + '<span style="flex:1">Este repositório não está associado a um projeto do DevBrain.</span><button type="button" class="btn outline sm" id="linkBtn">Associar projeto</button>';
+    const link = $('linkBtn');
+    if (link) link.addEventListener('click', () => vscode.postMessage({ type: 'linkProject' }));
+  }
 
   function opt(value, label) { const o = document.createElement('option'); o.value = value; o.textContent = label; return o; }
   function currentRepo() { return repos.find((x) => x.root === $('repo').value) || repos[0]; }
@@ -356,6 +443,7 @@ const FORM_SCRIPT = /* js */ `
       sel.value = prev && [...r.local, ...r.remote].includes(prev) ? prev : (r.current || r.local[0] || '');
     }
     updatePreview();
+    updateProject();
   }
   function slug(t) {
     return t.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'tarefa';
@@ -392,7 +480,11 @@ const FORM_SCRIPT = /* js */ `
       repo: $('repo').value || (repos[0] && repos[0].root),
       branchMode: mode, newBranch: $('newBranch').value, base: $('base').value, existing: $('existing').value,
       useWorktree: $('useWorktree').checked,
+      attachments: files.map((f) => ({ name: f.name, mimeType: f.mimeType, data: f.data })),
     });
+  }
+  function setBusy(busy) {
+    $('submitBtn').disabled = busy; $('addMore').disabled = busy;
   }
 
   $('f').addEventListener('submit', (e) => { e.preventDefault(); submit(false); });
@@ -406,7 +498,7 @@ const FORM_SCRIPT = /* js */ `
 
   window.addEventListener('message', ({ data }) => {
     if (data.type === 'init') {
-      repos = data.repos; defaults = data.defaults;
+      repos = data.repos; defaults = data.defaults; queueMode = data.mode; limits = data.limits;
       $('repo').innerHTML = '';
       repos.forEach((r) => $('repo').appendChild(opt(r.root, r.name + ' — ' + r.root)));
       $('repoBox').hidden = repos.length < 2;
@@ -417,9 +509,14 @@ const FORM_SCRIPT = /* js */ `
       updatePreview();
     } else if (data.type === 'repos') {
       repos = data.repos; fillBranches();
+    } else if (data.type === 'busy') {
+      setBusy(data.busy);
     } else if (data.type === 'error') {
+      setBusy(false);
       showError(data.message);
     } else if (data.type === 'reset') {
+      setBusy(false);
+      files = []; renderFiles();
       $('title').value = ''; $('prompt').value = ''; $('newBranch').value = '';
       updatePreview(); updateCounter(); vscode.postMessage({ type: 'refresh' }); $('title').focus();
     }

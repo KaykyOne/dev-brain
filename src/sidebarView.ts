@@ -1,6 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { TaskQueue } from './queue';
+import { TaskQueueApi } from './queueApi';
 import { AGENT_LABEL } from './types';
 import { mediaRoot, page } from './webviewHtml';
 
@@ -17,17 +17,31 @@ const ALLOWED_COMMANDS = new Set([
   'agentTasks.delete',
   'agentTasks.moveUp',
   'agentTasks.moveDown',
+  'agentTasks.openInDevBrain',
+  'agentTasks.connect',
+  'agentTasks.linkProject',
+  'agentTasks.refresh',
 ]);
 
 export class QueueViewProvider implements vscode.WebviewViewProvider {
   static readonly id = 'agentTasks.queue';
   private view?: vscode.WebviewView;
+  private sub?: vscode.Disposable;
+  private queue!: TaskQueueApi;
 
   constructor(
     private readonly extUri: vscode.Uri,
-    private readonly queue: TaskQueue,
+    queue: TaskQueueApi,
   ) {
-    queue.onDidChange(() => this.push());
+    this.setQueue(queue);
+  }
+
+  /** Troca a fila (ao conectar/desconectar do DevBrain). */
+  setQueue(queue: TaskQueueApi): void {
+    this.sub?.dispose();
+    this.queue = queue;
+    this.sub = queue.onDidChange(() => this.push());
+    this.push();
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -60,15 +74,21 @@ export class QueueViewProvider implements vscode.WebviewViewProvider {
     if (!this.view?.visible) {
       return;
     }
-    const multiRepo = new Set(this.queue.all().map((t) => t.repoRoot)).size > 1;
+    const conn = this.queue.connection();
+    const multiRepo = new Set(this.queue.all().map((t) => t.project ?? t.repoRoot)).size > 1;
     let pos = 0;
     const tasks = this.queue.all().map((t) => ({
       id: t.id,
       title: t.title,
       agent: AGENT_LABEL[t.agent],
       agentId: t.agent,
-      branch: t.branch,
-      repo: multiRepo ? path.basename(t.repoRoot) : '',
+      branch: t.branch ?? t.requestedBranch ?? (t.branchMode === 'new' ? 'nova (IA escolhe)' : '—'),
+      repo: multiRepo ? t.projectName ?? path.basename(t.repoRoot) : '',
+      local: this.queue.isLocal(t),
+      remote: !!t.remote,
+      runner: t.runner ?? '',
+      attachments: t.attachments.length,
+      cancelRequested: !!t.cancelRequested,
       status: t.status,
       position: t.status === 'queued' ? ++pos : 0,
       startedAt: t.startedAt,
@@ -79,7 +99,7 @@ export class QueueViewProvider implements vscode.WebviewViewProvider {
       committed: !!t.committed,
       hasWorktree: !!(t.worktreePath || t.cwd),
     }));
-    void this.view.webview.postMessage({ type: 'state', tasks, paused: this.queue.isPaused() });
+    void this.view.webview.postMessage({ type: 'state', tasks, paused: this.queue.isPaused(), conn });
   }
 
   private html(webview: vscode.Webview): string {
@@ -96,6 +116,7 @@ export class QueueViewProvider implements vscode.WebviewViewProvider {
     <button class="btn ghost icon-btn" id="clearBtn" data-cmd="agentTasks.clearFinished" title="Limpar concluídas e canceladas"></button>
   </div>
   <div id="stats" class="stats"></div>
+  <div id="conn"></div>
   <div id="paused" class="alert paused" hidden></div>
   <div id="list"></div>
 </div>`,
@@ -152,6 +173,18 @@ const CSS = /* css */ `
   .actions .btn.danger:hover { color: var(--destructive); background: color-mix(in oklch, var(--destructive) 10%, transparent); }
   .task:not(:hover):not(:focus-within):not(.running) .actions { opacity: 0; height: 0; margin-bottom: -8px; overflow: hidden; }
 
+  .conn { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-foreground); padding: 0 2px; min-width: 0; }
+  .conn .dot { width: 7px; height: 7px; border-radius: 999px; background: var(--success); flex-shrink: 0; box-shadow: 0 0 0 3px color-mix(in oklch, var(--success) 20%, transparent); }
+  .conn .host { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .conn .grow { flex: 1; }
+  .conn .linkish { background: none; border: 0; padding: 0; font: inherit; color: var(--foreground); cursor: pointer; white-space: nowrap; }
+  .conn .linkish:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .alert.conn-error { display: grid; gap: 8px; font-size: 12px; }
+  .alert.conn-error .row { display: flex; gap: 8px; align-items: flex-start; }
+  .alert.conn-error .actions-row { display: flex; gap: 6px; }
+  .alert.warn { border-color: color-mix(in oklch, var(--warning) 40%, transparent); background: color-mix(in oklch, var(--warning) 8%, transparent); color: var(--foreground); }
+  .alert.warn .icon { color: var(--warning); }
+  .runner { font-size: 11px; color: var(--muted-foreground); align-self: center; }
   .empty { display: grid; justify-items: center; gap: 8px; text-align: center; padding: 32px 16px; border: 1px dashed var(--border); border-radius: var(--radius-xl); }
   .empty-icon { display: grid; place-content: center; width: 40px; height: 40px; border-radius: var(--radius-lg); background: var(--muted); margin-bottom: 4px; }
   .empty-title { font-size: 14px; font-weight: 500; }
@@ -205,15 +238,21 @@ const SCRIPT = /* js */ `
       a.push(action('ban', 'agentTasks.cancel', 'Cancelar', 'danger'));
       a.push(action('trash', 'agentTasks.delete', 'Excluir', 'danger'));
     } else if (t.status === 'running') {
-      a.push(action('log', 'agentTasks.openLog', 'Ver log ao vivo'));
-      a.push(action('diff', 'agentTasks.showDiff', 'Ver alterações'));
-      a.push(action('folder', 'agentTasks.openWorktree', 'Abrir worktree'));
+      if (t.local) {
+        a.push(action('log', 'agentTasks.openLog', 'Ver log ao vivo'));
+        a.push(action('diff', 'agentTasks.showDiff', 'Ver alterações'));
+        a.push(action('folder', 'agentTasks.openWorktree', 'Abrir worktree'));
+      }
+      if (t.remote) a.push(action('external', 'agentTasks.openInDevBrain', 'Abrir no DevBrain'));
       a.push('<span class="spacer"></span>');
-      a.push(action('stop', 'agentTasks.cancel', 'Interromper', 'danger'));
+      if (!t.cancelRequested) a.push(action('stop', 'agentTasks.cancel', 'Interromper', 'danger'));
     } else {
-      a.push(action('diff', 'agentTasks.showDiff', 'Ver alterações'));
-      a.push(action('log', 'agentTasks.openLog', 'Ver log'));
-      if (t.hasWorktree) a.push(action('folder', 'agentTasks.openWorktree', 'Abrir worktree'));
+      if (t.local) {
+        a.push(action('diff', 'agentTasks.showDiff', 'Ver alterações'));
+        a.push(action('log', 'agentTasks.openLog', 'Ver log'));
+        if (t.hasWorktree) a.push(action('folder', 'agentTasks.openWorktree', 'Abrir worktree'));
+      }
+      if (t.remote) a.push(action('external', 'agentTasks.openInDevBrain', 'Abrir no DevBrain'));
       a.push('<span class="spacer"></span>');
       a.push(action('retry', 'agentTasks.retry', 'Rodar de novo'));
       a.push(action('trash', 'agentTasks.delete', 'Excluir', 'danger'));
@@ -226,21 +265,51 @@ const SCRIPT = /* js */ `
     const snippet = t.error
       ? '<div class="snippet err">' + esc(t.error) + '</div>'
       : t.summary ? '<div class="snippet">' + esc(t.summary) + '</div>' : '';
-    return '<div class="task ' + t.status + '" tabindex="0" data-id="' + t.id + '" title="Clique para ver o log">' +
+    const tip = t.local ? 'Clique para ver o log' : 'Clique para abrir no DevBrain';
+    return '<div class="task ' + t.status + '" tabindex="0" data-id="' + t.id + '" data-local="' + (t.local ? '1' : '0') + '" title="' + tip + '">' +
       '<div class="task-top">' + lead + '<div class="task-title">' + esc(t.title) + '</div>' +
       '<span class="time" data-time="' + t.id + '">' + timeText(t) + '</span></div>' +
       '<div class="meta">' +
         '<span class="badge secondary">' + icon(t.agentId === 'codex' ? 'terminal' : 'sparkles', 'xs') + '<span>' + esc(t.agent) + '</span></span>' +
         '<span class="badge outline branch">' + icon('branch', 'xs') + '<span>' + esc(t.branch) + '</span></span>' +
         (t.repo ? '<span class="badge outline"><span>' + esc(t.repo) + '</span></span>' : '') +
+        (t.attachments ? '<span class="badge outline">' + icon('paperclip', 'xs') + '<span>' + t.attachments + '</span></span>' : '') +
+        (t.cancelRequested && t.status === 'running' ? '<span class="badge destructive"><span>cancelando…</span></span>' : '') +
+        (t.status === 'running' && !t.local && t.runner ? '<span class="runner">em ' + esc(t.runner) + '</span>' : '') +
         (t.status === 'done' && t.committed ? '<span class="badge success">' + icon('check', 'xs') + '<span>commitado</span></span>' : '') +
       '</div>' + snippet +
       '<div class="actions">' + actionsFor(t) + '</div>' +
     '</div>';
   }
 
+  function renderConn(conn) {
+    const el = $('conn');
+    if (!conn) { el.innerHTML = ''; return; }
+    if (conn.mode === 'local') {
+      el.className = 'conn';
+      el.innerHTML = icon('layers', 'xs') + '<span class="grow">Fila local</span><button class="linkish" data-cmd="agentTasks.connect">Conectar ao DevBrain</button>';
+      return;
+    }
+    const host = (conn.url || '').replace(/^https?:[/][/]/, '');
+    const noProject = !conn.ok && (!conn.projects || conn.projects.length === 0);
+    if (conn.ok) {
+      el.className = 'conn';
+      el.innerHTML = '<span class="dot"></span><span class="host" title="' + esc(conn.url) + '">DevBrain · ' + esc(host) + '</span><span class="grow"></span>' +
+        '<span title="Projetos atendidos por esta janela">' + esc((conn.projects || []).map((p) => p.slug).join(', ')) + '</span>';
+      return;
+    }
+    el.className = 'alert conn-error ' + (noProject ? 'warn' : 'destructive');
+    el.innerHTML = '<div class="row">' + icon('alert', 'sm') + '<span>' + esc(conn.message || 'Sem conexão com o DevBrain.') + '</span></div>' +
+      '<div class="actions-row">' +
+      (noProject ? '<button class="btn outline sm" data-cmd="agentTasks.linkProject">' + icon('link', 'xs') + 'Associar projeto</button>'
+                 : '<button class="btn outline sm" data-cmd="agentTasks.refresh">' + icon('retry', 'xs') + 'Tentar de novo</button>' +
+                   '<button class="btn ghost sm" data-cmd="agentTasks.connect">Reconfigurar</button>') +
+      '</div>';
+  }
+
   function render() {
     const { tasks, paused } = state;
+    renderConn(state.conn);
     const count = (s) => tasks.filter((t) => t.status === s).length;
     const running = count('running'), queued = count('queued'), failed = count('failed'), done = count('done');
 
@@ -264,7 +333,9 @@ const SCRIPT = /* js */ `
     if (tasks.length === 0) {
       $('list').innerHTML = '<div class="empty"><div class="empty-icon">' + icon('list') + '</div>' +
         '<div class="empty-title">Nenhuma tarefa</div>' +
-        '<div class="empty-desc">Cadastre uma tarefa e o Claude Code ou o Codex executa numa branch própria. Você recebe uma notificação quando terminar.</div>' +
+        '<div class="empty-desc">' + (state.conn && state.conn.mode === 'devbrain'
+          ? 'Cadastre aqui ou no painel do DevBrain. Esta janela pega a próxima da fila, executa numa branch própria e avisa quando terminar.'
+          : 'Cadastre uma tarefa e o Claude Code ou o Codex executa numa branch própria. Você recebe uma notificação quando terminar.') + '</div>' +
         '<button class="btn sm" data-cmd="agentTasks.newTask">' + icon('plus', 'sm') + 'Nova tarefa</button></div>';
       return;
     }
@@ -297,11 +368,11 @@ const SCRIPT = /* js */ `
       return;
     }
     const task = e.target.closest('.task');
-    if (task) cmd('agentTasks.openLog', task.dataset.id);
+    if (task) cmd(task.dataset.local === '1' ? 'agentTasks.openLog' : 'agentTasks.openInDevBrain', task.dataset.id);
   });
   document.addEventListener('keydown', (e) => {
     const task = e.target.closest && e.target.closest('.task');
-    if (task && e.target === task && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); cmd('agentTasks.openLog', task.dataset.id); }
+    if (task && e.target === task && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); cmd(task.dataset.local === '1' ? 'agentTasks.openLog' : 'agentTasks.openInDevBrain', task.dataset.id); }
   });
 
   setInterval(() => {

@@ -21,6 +21,7 @@ export function page(opts: {
     "default-src 'none'",
     `style-src ${opts.webview.cspSource} 'unsafe-inline'`,
     `font-src ${opts.webview.cspSource}`,
+    `img-src ${opts.webview.cspSource} data:`,
     `script-src 'nonce-${nonce}'`,
   ].join('; ');
   return `<!DOCTYPE html>

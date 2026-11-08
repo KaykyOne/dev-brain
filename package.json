@@ -1,8 +1,8 @@
 {
   "name": "agent-tasks",
   "displayName": "Agent Tasks — fila de tarefas para Claude e Codex",
-  "description": "Cadastre tarefas, escolha a branch e deixe Claude Code ou Codex executarem em fila, cada uma na sua branch/worktree. Notifica quando termina.",
-  "version": "0.2.0",
+  "description": "Fila de tarefas para Claude Code e Codex: cadastre no VS Code ou no DevBrain, com anexos, e o agente executa numa branch própria e avisa quando terminar.",
+  "version": "0.3.0",
   "publisher": "kaykyzioti",
   "license": "MIT",
   "engines": {
@@ -107,6 +107,35 @@
         "title": "Descer na fila",
         "category": "Agent Tasks",
         "icon": "$(arrow-down)"
+      },
+      {
+        "command": "agentTasks.connect",
+        "title": "Conectar ao DevBrain",
+        "category": "Agent Tasks",
+        "icon": "$(cloud)"
+      },
+      {
+        "command": "agentTasks.disconnect",
+        "title": "Desconectar do DevBrain",
+        "category": "Agent Tasks"
+      },
+      {
+        "command": "agentTasks.linkProject",
+        "title": "Associar repositório a um projeto do DevBrain",
+        "category": "Agent Tasks",
+        "icon": "$(link)"
+      },
+      {
+        "command": "agentTasks.openInDevBrain",
+        "title": "Abrir no DevBrain",
+        "category": "Agent Tasks",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "agentTasks.refresh",
+        "title": "Sincronizar",
+        "category": "Agent Tasks",
+        "icon": "$(refresh)"
       }
     ],
     "menus": {
@@ -142,6 +171,32 @@
         {
           "command": "agentTasks.moveDown",
           "when": "false"
+        },
+        {
+          "command": "agentTasks.openInDevBrain",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "agentTasks.refresh",
+          "when": "view == agentTasks.queue",
+          "group": "navigation@1"
+        },
+        {
+          "command": "agentTasks.connect",
+          "when": "view == agentTasks.queue",
+          "group": "1_devbrain@1"
+        },
+        {
+          "command": "agentTasks.linkProject",
+          "when": "view == agentTasks.queue",
+          "group": "1_devbrain@2"
+        },
+        {
+          "command": "agentTasks.disconnect",
+          "when": "view == agentTasks.queue",
+          "group": "1_devbrain@3"
         }
       ]
     },
@@ -261,6 +316,23 @@
           },
           "default": [],
           "markdownDescription": "Argumentos extras para o `codex exec` (ex.: `[\"-m\", \"gpt-5.5\"]`)."
+        },
+        "agentTasks.devbrain.url": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "URL do DevBrain (ex.: `https://seu-servidor/devbrain`). Com ela e a chave (comando **Conectar ao DevBrain**), as tarefas ficam no servidor e podem ser cadastradas pelo painel. Vazio: fila local."
+        },
+        "agentTasks.devbrain.pollSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 3,
+          "maximum": 120,
+          "description": "Intervalo (segundos) para buscar tarefas novas no DevBrain."
+        },
+        "agentTasks.runnerName": {
+          "type": "string",
+          "default": "",
+          "description": "Nome desta máquina no DevBrain (padrão: hostname)."
         }
       }
     }

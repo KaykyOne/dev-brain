@@ -15,6 +15,30 @@ Cada tarefa roda, por padrão, num **git worktree isolado**, então seu checkout
 
 Ao terminar, as alterações que ficaram pendentes são commitadas na branch da tarefa (`agentTasks.autoCommit`). A extensão nunca faz push.
 
+## Anexos
+
+Dá para anexar imagens e arquivos às instruções: arraste para a área de anexos, **cole um print com Ctrl+V** no campo de
+instruções ou escolha do computador (até 10 arquivos, 10 MB cada). Os anexos ficam fora do repositório (não entram no
+commit) e são passados ao agente: o Claude Code recebe acesso à pasta e o Codex recebe as imagens com `--image`.
+
+## Integração com o DevBrain
+
+Com o DevBrain conectado, as tarefas ficam guardadas no servidor:
+
+- você cadastra pela extensão **ou pela página Tarefas do painel** (com anexos);
+- esta janela pega a próxima tarefa da fila dos projetos abertos, executa e reporta o progresso, o log e o resultado;
+- o painel mostra tudo ao vivo, deixa cancelar, reordenar e rodar de novo, e avisa no sino quando termina;
+- duas máquinas nunca pegam a mesma tarefa, e tarefas da mesma branch não rodam ao mesmo tempo.
+
+**Conectar:** rode `Agent Tasks: Conectar ao DevBrain`. A URL e a chave de acesso são preenchidas a partir do MCP do
+DevBrain já configurado no Claude Code (`~/.claude.json`). Também dá para colar a chave gerada em `/mcp` no painel. A
+chave fica no cofre de segredos do VS Code.
+
+**Projeto:** a extensão descobre o projeto pelo `AGENTS.md` (ou `CLAUDE.md`) do repositório, no trecho
+`Projeto no DevBrain: \`slug\`` que o próprio DevBrain gera. Sem ele, use `Agent Tasks: Associar repositório a um projeto do DevBrain`.
+
+Sem DevBrain configurado, a fila funciona só localmente, como antes.
+
 ## Interface
 
 A lista lateral e o formulário usam o mesmo visual do DevBrain: tokens do shadcn/ui (neutral), fonte Geist e ícones lucide. O tema claro ou escuro acompanha o tema do VS Code.
@@ -33,6 +57,9 @@ As ações aparecem ao passar o mouse sobre cada card. Clicar no card abre o log
 
 | Configuração | Padrão | Descrição |
 | --- | --- | --- |
+| `agentTasks.devbrain.url` | vazio | URL do DevBrain (vazio: fila local) |
+| `agentTasks.devbrain.pollSeconds` | `5` | Intervalo de sincronização com o DevBrain |
+| `agentTasks.runnerName` | hostname | Nome desta máquina no DevBrain |
 | `agentTasks.defaultAgent` | `claude` | Agente pré-selecionado |
 | `agentTasks.maxParallel` | `1` | Tarefas simultâneas |
 | `agentTasks.useWorktree` | `true` | Worktree isolado por tarefa |
