@@ -15,7 +15,13 @@ Cada tarefa roda, por padrão, num **git worktree isolado**, então seu checkout
 
 Ao terminar, as alterações que ficaram pendentes são commitadas na branch da tarefa (`agentTasks.autoCommit`). A extensão nunca faz push.
 
+## Interface
+
+A lista lateral e o formulário usam o mesmo visual do DevBrain: tokens do shadcn/ui (neutral), fonte Geist e ícones lucide. O tema claro ou escuro acompanha o tema do VS Code.
+
 ## Ações na lista
+
+As ações aparecem ao passar o mouse sobre cada card. Clicar no card abre o log.
 
 | Status | Ações |
 | --- | --- |

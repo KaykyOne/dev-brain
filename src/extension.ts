@@ -3,20 +3,22 @@ import * as vscode from 'vscode';
 import { git, tryGit, worktrees } from './git';
 import { NewTaskPanel } from './newTaskPanel';
 import { TaskQueue } from './queue';
-import { TaskTreeProvider } from './tree';
+import { QueueViewProvider } from './sidebarView';
 import { Task } from './types';
 
 export function activate(ctx: vscode.ExtensionContext): void {
   const queue = new TaskQueue(ctx);
-  const tree = new TaskTreeProvider(queue);
-  const view = vscode.window.createTreeView('agentTasks.queue', { treeDataProvider: tree });
+  ctx.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(QueueViewProvider.id, new QueueViewProvider(ctx.extensionUri, queue), {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
+  );
 
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   status.command = 'agentTasks.queue.focus';
   const refreshStatus = () => {
     const running = queue.all().filter((t) => t.status === 'running').length;
     const queued = queue.all().filter((t) => t.status === 'queued').length;
-    view.badge = running + queued ? { value: running + queued, tooltip: `${running} executando, ${queued} na fila` } : undefined;
     if (running + queued === 0) {
       status.hide();
       return;
@@ -28,16 +30,9 @@ export function activate(ctx: vscode.ExtensionContext): void {
   queue.onDidChange(refreshStatus);
   refreshStatus();
 
-  // Atualiza o tempo decorrido das tarefas em execução.
-  const ticker = setInterval(() => {
-    if (queue.all().some((t) => t.status === 'running')) {
-      tree.refresh();
-    }
-  }, 5000);
-
-  /** Comandos recebem o Task (árvore) ou o id (notificações). */
+  /** Comandos recebem o id da tarefa (sidebar e notificações). */
   const resolve = (arg: Task | string | undefined): Task | undefined => {
-    const id = typeof arg === 'string' ? arg : arg?.id ?? view.selection.find((n) => 'id' in n)?.id;
+    const id = typeof arg === 'string' ? arg : arg?.id;
     return id ? queue.get(id) : undefined;
   };
 
@@ -159,7 +154,7 @@ export function activate(ctx: vscode.ExtensionContext): void {
     await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(dir), { forceNewWindow: true });
   });
 
-  ctx.subscriptions.push(queue, view, status, { dispose: () => clearInterval(ticker) });
+  ctx.subscriptions.push(queue, status);
   queue.pump();
 }
 

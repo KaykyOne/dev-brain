@@ -1,0 +1,320 @@
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { TaskQueue } from './queue';
+import { AGENT_LABEL } from './types';
+import { mediaRoot, page } from './webviewHtml';
+
+const ALLOWED_COMMANDS = new Set([
+  'agentTasks.newTask',
+  'agentTasks.pause',
+  'agentTasks.resume',
+  'agentTasks.clearFinished',
+  'agentTasks.openLog',
+  'agentTasks.showDiff',
+  'agentTasks.openWorktree',
+  'agentTasks.cancel',
+  'agentTasks.retry',
+  'agentTasks.delete',
+  'agentTasks.moveUp',
+  'agentTasks.moveDown',
+]);
+
+export class QueueViewProvider implements vscode.WebviewViewProvider {
+  static readonly id = 'agentTasks.queue';
+  private view?: vscode.WebviewView;
+
+  constructor(
+    private readonly extUri: vscode.Uri,
+    private readonly queue: TaskQueue,
+  ) {
+    queue.onDidChange(() => this.push());
+  }
+
+  resolveWebviewView(view: vscode.WebviewView): void {
+    this.view = view;
+    view.webview.options = { enableScripts: true, localResourceRoots: [mediaRoot(this.extUri)] };
+    view.webview.html = this.html(view.webview);
+    view.webview.onDidReceiveMessage((m: { type: string; command?: string; id?: string }) => {
+      if (m.type === 'ready') {
+        this.push();
+      } else if (m.type === 'cmd' && m.command && ALLOWED_COMMANDS.has(m.command)) {
+        void vscode.commands.executeCommand(m.command, m.id);
+      }
+    });
+    view.onDidChangeVisibility(() => view.visible && this.push());
+    this.updateBadge();
+  }
+
+  private updateBadge(): void {
+    if (!this.view) {
+      return;
+    }
+    const running = this.queue.all().filter((t) => t.status === 'running').length;
+    const queued = this.queue.all().filter((t) => t.status === 'queued').length;
+    this.view.badge =
+      running + queued ? { value: running + queued, tooltip: `${running} executando, ${queued} na fila` } : undefined;
+  }
+
+  private push(): void {
+    this.updateBadge();
+    if (!this.view?.visible) {
+      return;
+    }
+    const multiRepo = new Set(this.queue.all().map((t) => t.repoRoot)).size > 1;
+    let pos = 0;
+    const tasks = this.queue.all().map((t) => ({
+      id: t.id,
+      title: t.title,
+      agent: AGENT_LABEL[t.agent],
+      agentId: t.agent,
+      branch: t.branch,
+      repo: multiRepo ? path.basename(t.repoRoot) : '',
+      status: t.status,
+      position: t.status === 'queued' ? ++pos : 0,
+      startedAt: t.startedAt,
+      finishedAt: t.finishedAt,
+      createdAt: t.createdAt,
+      summary: t.summary ? t.summary.slice(0, 400) : '',
+      error: t.status !== 'done' && t.error ? t.error.slice(0, 400) : '',
+      committed: !!t.committed,
+      hasWorktree: !!(t.worktreePath || t.cwd),
+    }));
+    void this.view.webview.postMessage({ type: 'state', tasks, paused: this.queue.isPaused() });
+  }
+
+  private html(webview: vscode.Webview): string {
+    return page({
+      webview,
+      extUri: this.extUri,
+      title: 'Agent Tasks',
+      css: CSS,
+      body: `
+<div class="shell">
+  <div class="toolbar">
+    <button class="btn block" data-cmd="agentTasks.newTask"><span id="plusIcon"></span>Nova tarefa</button>
+    <button class="btn outline icon-btn" id="pauseBtn"></button>
+    <button class="btn ghost icon-btn" id="clearBtn" data-cmd="agentTasks.clearFinished" title="Limpar concluídas e canceladas"></button>
+  </div>
+  <div id="stats" class="stats"></div>
+  <div id="paused" class="alert paused" hidden></div>
+  <div id="list"></div>
+</div>`,
+      script: SCRIPT,
+    });
+  }
+}
+
+const CSS = /* css */ `
+  body { font-size: 13px; background: var(--background); }
+  .shell { padding: 12px; display: grid; gap: 12px; }
+  .toolbar { display: flex; gap: 6px; }
+  .toolbar .btn.block { flex: 1; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .stat { border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 8px 10px; background: var(--card); }
+  .stat-value { font-size: 18px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .stat-label { font-size: 11px; color: var(--muted-foreground); margin-top: 2px; }
+  .stat.running .stat-value { color: var(--info); }
+  .stat.failed .stat-value { color: var(--destructive); }
+  .alert.paused { align-items: center; justify-content: space-between; background: color-mix(in oklch, var(--warning) 10%, transparent); border-color: color-mix(in oklch, var(--warning) 35%, transparent); }
+  .alert.paused .lead { display: flex; gap: 8px; align-items: center; font-weight: 500; }
+  .alert.paused .lead .icon { margin: 0; color: var(--warning); }
+
+  .section { display: grid; gap: 6px; }
+  .section + .section { margin-top: 6px; }
+  .section-head { display: flex; align-items: center; gap: 6px; padding: 0 2px; background: none; border: 0; color: var(--muted-foreground); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; text-align: left; }
+  .section-head:hover { color: var(--foreground); }
+  .section-head .count { margin-left: auto; font-variant-numeric: tabular-nums; }
+  .section-head .icon.chev { transition: transform .15s; }
+  .section.collapsed .icon.chev { transform: rotate(-90deg); }
+  .section.collapsed .items { display: none; }
+  .items { display: grid; gap: 6px; }
+
+  .task { position: relative; display: grid; gap: 8px; padding: 10px 12px; border-radius: var(--radius-lg); background: var(--card); box-shadow: 0 0 0 1px color-mix(in oklch, var(--foreground) 10%, transparent); cursor: pointer; transition: box-shadow .15s, background .15s; outline: none; }
+  .task:hover { box-shadow: 0 0 0 1px color-mix(in oklch, var(--foreground) 20%, transparent); }
+  .task:focus-visible { box-shadow: 0 0 0 1px var(--ring), 0 0 0 4px color-mix(in oklch, var(--ring) 40%, transparent); }
+  .task.running { box-shadow: 0 0 0 1px color-mix(in oklch, var(--info) 45%, transparent); }
+  .task.running::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 2px; border-radius: 2px; background: var(--info); }
+  .task-top { display: flex; gap: 8px; align-items: flex-start; }
+  .task-top > .icon { margin-top: 1px; }
+  .s-running { color: var(--info); } .s-done { color: var(--success); } .s-failed { color: var(--destructive); } .s-queued, .s-cancelled { color: var(--muted-foreground); }
+  .pos { display: grid; place-content: center; min-width: 16px; height: 16px; margin-top: 1px; border-radius: 999px; background: var(--muted); color: var(--muted-foreground); font-size: 10px; font-weight: 600; }
+  .task-title { flex: 1; min-width: 0; font-weight: 500; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+  .time { font-size: 11px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; white-space: nowrap; margin-top: 1px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+  .meta .badge { font-size: 11px; height: 20px; padding: 0 7px; }
+  .meta .badge.branch { font-family: var(--font-mono); font-size: 11px; max-width: 100%; }
+  .snippet { font-size: 12px; color: var(--muted-foreground); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+  .snippet.err { color: var(--destructive); }
+  .actions { display: flex; gap: 2px; margin: 0 -4px -4px; }
+  .actions .spacer { flex: 1; }
+  .actions .btn { color: var(--muted-foreground); }
+  .actions .btn:hover { color: var(--foreground); }
+  .actions .btn.danger:hover { color: var(--destructive); background: color-mix(in oklch, var(--destructive) 10%, transparent); }
+  .task:not(:hover):not(:focus-within):not(.running) .actions { opacity: 0; height: 0; margin-bottom: -8px; overflow: hidden; }
+
+  .empty { display: grid; justify-items: center; gap: 8px; text-align: center; padding: 32px 16px; border: 1px dashed var(--border); border-radius: var(--radius-xl); }
+  .empty-icon { display: grid; place-content: center; width: 40px; height: 40px; border-radius: var(--radius-lg); background: var(--muted); margin-bottom: 4px; }
+  .empty-title { font-size: 14px; font-weight: 500; }
+  .empty-desc { font-size: 12px; color: var(--muted-foreground); max-width: 240px; margin-bottom: 8px; }
+`;
+
+const SCRIPT = /* js */ `
+  let state = { tasks: [], paused: false };
+  const collapsed = new Set(vscode.getState()?.collapsed ?? ['done', 'cancelled']);
+  const SECTIONS = [
+    ['running', 'Executando'], ['queued', 'Na fila'], ['failed', 'Com falha'], ['done', 'Concluídas'], ['cancelled', 'Canceladas'],
+  ];
+  const STATUS_ICON = { running: icon('loader', 'sm spin s-running'), done: icon('done', 'sm s-done'), failed: icon('failed', 'sm s-failed'), cancelled: icon('ban', 'sm s-cancelled'), queued: icon('clock', 'sm s-queued') };
+
+  $('plusIcon').outerHTML = icon('plus');
+  $('clearBtn').innerHTML = icon('clear');
+
+  const cmd = (command, id) => vscode.postMessage({ type: 'cmd', command, id });
+
+  function fmtDuration(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return s + 's';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + 'min ' + String(s % 60).padStart(2, '0') + 's';
+    return Math.floor(m / 60) + 'h ' + String(m % 60).padStart(2, '0') + 'min';
+  }
+  function fmtAgo(ts) {
+    const s = Math.round((Date.now() - ts) / 1000);
+    if (s < 60) return 'agora';
+    if (s < 3600) return 'há ' + Math.floor(s / 60) + 'min';
+    if (s < 86400) return 'há ' + Math.floor(s / 3600) + 'h';
+    return new Date(ts).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+  }
+  function timeText(t) {
+    if (t.status === 'running') return fmtDuration(Date.now() - t.startedAt);
+    if (t.status === 'queued') return fmtAgo(t.createdAt);
+    if (t.startedAt && t.finishedAt) return fmtDuration(t.finishedAt - t.startedAt);
+    return t.finishedAt ? fmtAgo(t.finishedAt) : '';
+  }
+
+  function action(name, command, title, extra = '') {
+    return '<button class="btn ghost icon-btn xs ' + extra + '" data-cmd="' + command + '" title="' + title + '" aria-label="' + title + '">' + icon(name, 'sm') + '</button>';
+  }
+  function actionsFor(t) {
+    const a = [];
+    if (t.status === 'queued') {
+      if (t.position > 1) a.push(action('up', 'agentTasks.moveUp', 'Subir na fila'));
+      a.push(action('down', 'agentTasks.moveDown', 'Descer na fila'));
+      a.push('<span class="spacer"></span>');
+      a.push(action('log', 'agentTasks.openLog', 'Ver log'));
+      a.push(action('ban', 'agentTasks.cancel', 'Cancelar', 'danger'));
+      a.push(action('trash', 'agentTasks.delete', 'Excluir', 'danger'));
+    } else if (t.status === 'running') {
+      a.push(action('log', 'agentTasks.openLog', 'Ver log ao vivo'));
+      a.push(action('diff', 'agentTasks.showDiff', 'Ver alterações'));
+      a.push(action('folder', 'agentTasks.openWorktree', 'Abrir worktree'));
+      a.push('<span class="spacer"></span>');
+      a.push(action('stop', 'agentTasks.cancel', 'Interromper', 'danger'));
+    } else {
+      a.push(action('diff', 'agentTasks.showDiff', 'Ver alterações'));
+      a.push(action('log', 'agentTasks.openLog', 'Ver log'));
+      if (t.hasWorktree) a.push(action('folder', 'agentTasks.openWorktree', 'Abrir worktree'));
+      a.push('<span class="spacer"></span>');
+      a.push(action('retry', 'agentTasks.retry', 'Rodar de novo'));
+      a.push(action('trash', 'agentTasks.delete', 'Excluir', 'danger'));
+    }
+    return a.join('');
+  }
+
+  function card(t) {
+    const lead = t.status === 'queued' ? '<span class="pos">' + t.position + '</span>' : STATUS_ICON[t.status];
+    const snippet = t.error
+      ? '<div class="snippet err">' + esc(t.error) + '</div>'
+      : t.summary ? '<div class="snippet">' + esc(t.summary) + '</div>' : '';
+    return '<div class="task ' + t.status + '" tabindex="0" data-id="' + t.id + '" title="Clique para ver o log">' +
+      '<div class="task-top">' + lead + '<div class="task-title">' + esc(t.title) + '</div>' +
+      '<span class="time" data-time="' + t.id + '">' + timeText(t) + '</span></div>' +
+      '<div class="meta">' +
+        '<span class="badge secondary">' + icon(t.agentId === 'codex' ? 'terminal' : 'sparkles', 'xs') + '<span>' + esc(t.agent) + '</span></span>' +
+        '<span class="badge outline branch">' + icon('branch', 'xs') + '<span>' + esc(t.branch) + '</span></span>' +
+        (t.repo ? '<span class="badge outline"><span>' + esc(t.repo) + '</span></span>' : '') +
+        (t.status === 'done' && t.committed ? '<span class="badge success">' + icon('check', 'xs') + '<span>commitado</span></span>' : '') +
+      '</div>' + snippet +
+      '<div class="actions">' + actionsFor(t) + '</div>' +
+    '</div>';
+  }
+
+  function render() {
+    const { tasks, paused } = state;
+    const count = (s) => tasks.filter((t) => t.status === s).length;
+    const running = count('running'), queued = count('queued'), failed = count('failed'), done = count('done');
+
+    $('pauseBtn').innerHTML = paused ? icon('play') : icon('pause');
+    $('pauseBtn').title = paused ? 'Retomar fila' : 'Pausar fila';
+    $('pauseBtn').dataset.cmd = paused ? 'agentTasks.resume' : 'agentTasks.pause';
+    $('clearBtn').disabled = !tasks.some((t) => t.status === 'done' || t.status === 'cancelled');
+
+    $('stats').hidden = tasks.length === 0;
+    $('stats').innerHTML =
+      '<div class="stat running"><div class="stat-value">' + running + '</div><div class="stat-label">executando</div></div>' +
+      '<div class="stat"><div class="stat-value">' + queued + '</div><div class="stat-label">na fila</div></div>' +
+      (failed
+        ? '<div class="stat failed"><div class="stat-value">' + failed + '</div><div class="stat-label">com falha</div></div>'
+        : '<div class="stat"><div class="stat-value">' + done + '</div><div class="stat-label">concluídas</div></div>');
+
+    $('paused').hidden = !paused;
+    $('paused').innerHTML = '<span class="lead">' + icon('pause', 'sm') + 'Fila pausada</span>' +
+      '<button class="btn outline sm" data-cmd="agentTasks.resume">' + icon('play', 'xs') + 'Retomar</button>';
+
+    if (tasks.length === 0) {
+      $('list').innerHTML = '<div class="empty"><div class="empty-icon">' + icon('list') + '</div>' +
+        '<div class="empty-title">Nenhuma tarefa</div>' +
+        '<div class="empty-desc">Cadastre uma tarefa e o Claude Code ou o Codex executa numa branch própria. Você recebe uma notificação quando terminar.</div>' +
+        '<button class="btn sm" data-cmd="agentTasks.newTask">' + icon('plus', 'sm') + 'Nova tarefa</button></div>';
+      return;
+    }
+
+    $('list').innerHTML = SECTIONS.map(([status, label]) => {
+      let list = tasks.filter((t) => t.status === status);
+      if (!list.length) return '';
+      if (status !== 'queued' && status !== 'running') list = [...list].sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
+      return '<div class="section' + (collapsed.has(status) ? ' collapsed' : '') + '" data-section="' + status + '">' +
+        '<button class="section-head" data-toggle="' + status + '">' + icon('chevronDown', 'xs chev') + label +
+        '<span class="count">' + list.length + '</span></button>' +
+        '<div class="items">' + list.map(card).join('') + '</div></div>';
+    }).join('');
+  }
+
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-cmd]');
+    if (btn) {
+      e.stopPropagation();
+      const task = btn.closest('.task');
+      cmd(btn.dataset.cmd, task ? task.dataset.id : undefined);
+      return;
+    }
+    const toggle = e.target.closest('[data-toggle]');
+    if (toggle) {
+      const s = toggle.dataset.toggle;
+      collapsed.has(s) ? collapsed.delete(s) : collapsed.add(s);
+      vscode.setState({ collapsed: [...collapsed] });
+      toggle.parentElement.classList.toggle('collapsed');
+      return;
+    }
+    const task = e.target.closest('.task');
+    if (task) cmd('agentTasks.openLog', task.dataset.id);
+  });
+  document.addEventListener('keydown', (e) => {
+    const task = e.target.closest && e.target.closest('.task');
+    if (task && e.target === task && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); cmd('agentTasks.openLog', task.dataset.id); }
+  });
+
+  setInterval(() => {
+    for (const t of state.tasks) {
+      if (t.status !== 'running' && t.status !== 'queued') continue;
+      const el = document.querySelector('[data-time="' + t.id + '"]');
+      if (el) el.textContent = timeText(t);
+    }
+  }, 1000);
+
+  window.addEventListener('message', ({ data }) => {
+    if (data.type === 'state') { state = data; render(); }
+  });
+  render();
+  vscode.postMessage({ type: 'ready' });
+`;

@@ -1,10 +1,10 @@
-import * as crypto from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { branchExists, currentBranch, isValidBranchName, listBranches, repoRoot } from './git';
 import { TaskQueue } from './queue';
 import { slugify } from './runner';
 import { AgentId, Task } from './types';
+import { mediaRoot, page } from './webviewHtml';
 
 interface RepoInfo {
   root: string;
@@ -61,16 +61,20 @@ export class NewTaskPanel {
   }
 
   private readonly panel: vscode.WebviewPanel;
+  private readonly extUri: vscode.Uri;
 
   private constructor(
     ctx: vscode.ExtensionContext,
     private readonly queue: TaskQueue,
     private repos: RepoInfo[],
   ) {
+    this.extUri = ctx.extensionUri;
     this.panel = vscode.window.createWebviewPanel('agentTasks.new', 'Nova tarefa', vscode.ViewColumn.Active, {
       enableScripts: true,
       retainContextWhenHidden: true,
+      localResourceRoots: [mediaRoot(ctx.extensionUri)],
     });
+    this.panel.iconPath = vscode.Uri.joinPath(ctx.extensionUri, 'media', 'icon.svg');
     this.panel.webview.html = this.html();
     this.panel.onDidDispose(() => (NewTaskPanel.current = undefined), null, ctx.subscriptions);
     this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m), null, ctx.subscriptions);
@@ -191,132 +195,197 @@ export class NewTaskPanel {
   }
 
   private html(): string {
-    const nonce = crypto.randomBytes(16).toString('hex');
-    return /* html */ `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<style>
-  body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); padding: 16px 24px; max-width: 760px; }
-  h1 { font-size: 1.4em; font-weight: 600; margin: 0 0 16px; }
-  label { display: block; font-weight: 600; margin: 14px 0 4px; }
-  .hint { font-weight: normal; opacity: .7; font-size: .92em; }
-  input[type=text], textarea, select {
-    width: 100%; box-sizing: border-box; padding: 6px 8px; font: inherit;
-    color: var(--vscode-input-foreground); background: var(--vscode-input-background);
-    border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px;
+    return page({
+      webview: this.panel.webview,
+      extUri: this.extUri,
+      title: 'Nova tarefa',
+      css: FORM_CSS,
+      body: FORM_BODY,
+      script: FORM_SCRIPT,
+    });
   }
-  select { color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background); border-color: var(--vscode-dropdown-border, transparent); }
-  textarea { min-height: 180px; resize: vertical; font-family: var(--vscode-editor-font-family); }
-  input:focus, textarea:focus, select:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
-  .seg { display: inline-flex; border: 1px solid var(--vscode-button-secondaryBackground, #555); border-radius: 3px; overflow: hidden; }
-  .seg button { background: transparent; color: var(--vscode-foreground); border: 0; padding: 6px 14px; cursor: pointer; font: inherit; }
-  .seg button[aria-pressed=true] { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
-  .row { display: flex; gap: 12px; } .row > div { flex: 1; }
-  .check { display: flex; align-items: center; gap: 6px; font-weight: normal; margin-top: 14px; }
-  .actions { margin-top: 22px; display: flex; gap: 8px; align-items: center; }
-  .btn { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: 0; padding: 7px 16px; border-radius: 2px; cursor: pointer; font: inherit; }
-  .btn:hover { background: var(--vscode-button-hoverBackground); }
-  .btn.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
-  .error { color: var(--vscode-errorForeground); margin-top: 12px; min-height: 1.2em; }
-  .muted { opacity: .7; font-size: .9em; margin-left: auto; }
-  [hidden] { display: none !important; }
-</style>
-</head>
-<body>
-<h1>Nova tarefa</h1>
-<form id="f">
-  <div id="repoBox" hidden>
-    <label for="repo">Repositório</label>
-    <select id="repo"></select>
-  </div>
+}
 
-  <label for="title">Título</label>
-  <input type="text" id="title" placeholder="Ex.: Adicionar paginação na lista de pedidos" autofocus>
+const FORM_CSS = /* css */ `
+  .page { max-width: 720px; margin: 0 auto; padding: 32px 24px 48px; display: grid; gap: 24px; }
+  .page-head { display: flex; gap: 12px; align-items: flex-start; }
+  .page-head .head-icon { display: grid; place-content: center; width: 36px; height: 36px; border-radius: var(--radius-lg); background: var(--muted); flex-shrink: 0; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.3; }
+  .page-head p { margin: 2px 0 0; color: var(--muted-foreground); font-size: 14px; }
+  .card { gap: 20px; }
+  .section-title { font-size: 14px; font-weight: 500; margin: 0; }
+  .label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .label-row .counter { font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+  .optional { font-weight: 400; color: var(--muted-foreground); font-size: 13px; }
+  .branch-panel { display: grid; gap: 12px; }
+  .branch-preview { font-size: 12px; line-height: 1.8; color: var(--muted-foreground); }
+  .branch-preview .icon { vertical-align: -2px; margin-right: 4px; }
+  .branch-preview code { font-family: var(--font-mono); color: var(--foreground); background: var(--muted); padding: 1px 6px; border-radius: 4px; word-break: break-all; }
+  .footer-hint { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted-foreground); margin-right: auto; }
+  @media (max-width: 560px) { .field-row, .choice-grid { grid-template-columns: 1fr; } .footer-hint { display: none; } }
+`;
 
-  <label for="prompt">O que o agente deve fazer <span class="hint">— seja específico: arquivos, critérios de pronto, como testar</span></label>
-  <textarea id="prompt" placeholder="Descreva a tarefa..."></textarea>
-
-  <label>Agente</label>
-  <div class="seg" id="agent">
-    <button type="button" data-v="claude">Claude Code</button>
-    <button type="button" data-v="codex">Codex</button>
-  </div>
-
-  <label>Branch</label>
-  <div class="seg" id="mode">
-    <button type="button" data-v="new">Nova branch</button>
-    <button type="button" data-v="existing">Branch existente</button>
-  </div>
-
-  <div id="newBox" class="row">
+const FORM_BODY = /* html */ `
+<form class="page" id="f" novalidate>
+  <div class="page-head">
+    <div class="head-icon" id="headIcon"></div>
     <div>
-      <label for="newBranch">Nome <span class="hint">— vazio: a IA escolhe</span></label>
-      <input type="text" id="newBranch" placeholder="">
-    </div>
-    <div>
-      <label for="base">A partir de</label>
-      <select id="base"></select>
+      <h1>Nova tarefa</h1>
+      <p>O agente executa em segundo plano, numa branch própria, e você recebe uma notificação ao terminar.</p>
     </div>
   </div>
-  <div id="existingBox" hidden>
-    <label for="existing">Trabalhar na branch</label>
-    <select id="existing"></select>
-  </div>
 
-  <label class="check"><input type="checkbox" id="useWorktree"> Rodar em worktree isolado (não mexe no seu checkout atual)</label>
+  <div class="card">
+    <div class="field" id="repoBox" hidden>
+      <label class="label" for="repo">Repositório</label>
+      <div class="select-wrap"><select class="select" id="repo"></select><span data-icon="chevronDown"></span></div>
+    </div>
 
-  <div class="error" id="err"></div>
-  <div class="actions">
-    <button class="btn" type="submit">Adicionar à fila</button>
-    <button class="btn secondary" type="button" id="addMore">Adicionar e criar outra</button>
-    <span class="muted">Ctrl+Enter adiciona</span>
+    <div class="field">
+      <label class="label" for="title">Título</label>
+      <input class="input" id="title" placeholder="Ex.: Adicionar paginação na lista de pedidos" autocomplete="off" autofocus>
+    </div>
+
+    <div class="field">
+      <div class="label-row">
+        <label class="label" for="prompt">Instruções</label>
+        <span class="counter" id="counter"></span>
+      </div>
+      <textarea class="textarea" id="prompt" placeholder="Descreva o que precisa ser feito: arquivos envolvidos, critérios de pronto, como testar..."></textarea>
+      <p class="field-description">Seja específico. O agente roda sem ninguém acompanhando e não pode fazer perguntas.</p>
+    </div>
+
+    <hr class="separator">
+
+    <div class="field">
+      <span class="label">Agente</span>
+      <div class="choice-grid" role="radiogroup" aria-label="Agente">
+        <button type="button" class="choice" role="radio" data-agent="claude">
+          <span class="choice-icon"><span data-icon="sparkles"></span></span>
+          <span><div class="choice-title">Claude Code</div><div class="choice-desc">Anthropic · claude -p</div></span>
+        </button>
+        <button type="button" class="choice" role="radio" data-agent="codex">
+          <span class="choice-icon"><span data-icon="terminal"></span></span>
+          <span><div class="choice-title">Codex</div><div class="choice-desc">OpenAI · codex exec</div></span>
+        </button>
+      </div>
+    </div>
+
+    <div class="field">
+      <span class="label">Branch</span>
+      <div><div class="tabs-list" role="tablist">
+        <button type="button" class="tabs-trigger" role="tab" data-mode="new"><span data-icon="plus" data-cls="sm"></span>Nova branch</button>
+        <button type="button" class="tabs-trigger" role="tab" data-mode="existing"><span data-icon="branch" data-cls="sm"></span>Branch existente</button>
+      </div></div>
+
+      <div class="branch-panel" id="newBox">
+        <div class="field-row">
+          <div class="field">
+            <label class="label" for="newBranch">Nome <span class="optional">(opcional)</span></label>
+            <input class="input mono" id="newBranch" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label class="label" for="base">A partir de</label>
+            <div class="select-wrap"><select class="select" id="base"></select><span data-icon="chevronDown"></span></div>
+          </div>
+        </div>
+        <div class="branch-preview" id="preview"></div>
+      </div>
+
+      <div class="branch-panel" id="existingBox" hidden>
+        <div class="field">
+          <label class="label" for="existing">Trabalhar na branch</label>
+          <div class="select-wrap"><select class="select" id="existing"></select><span data-icon="chevronDown"></span></div>
+        </div>
+      </div>
+    </div>
+
+    <label class="check-field">
+      <span class="checkbox"><input type="checkbox" id="useWorktree"><span data-icon="check"></span></span>
+      <span>
+        <div class="label">Rodar em worktree isolado</div>
+        <p class="field-description">Não mexe no seu checkout atual, então você pode continuar trabalhando enquanto o agente executa.</p>
+      </span>
+    </label>
+
+    <div class="alert destructive" id="err" hidden></div>
+
+    <div class="card-footer">
+      <span class="footer-hint"><span class="kbd">Ctrl</span><span class="kbd">Enter</span> adiciona</span>
+      <button class="btn outline" type="button" id="addMore">Adicionar e criar outra</button>
+      <button class="btn" type="submit"><span data-icon="plus"></span>Adicionar à fila</button>
+    </div>
   </div>
 </form>
-<script nonce="${nonce}">
-  const vscode = acquireVsCodeApi();
-  const $ = (id) => document.getElementById(id);
+`;
+
+const FORM_SCRIPT = /* js */ `
   let repos = [], defaults = {}, agent = 'claude', mode = 'new';
 
-  function seg(id, value, onChange) {
-    const el = $(id);
-    const set = (v) => { el.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === v))); onChange(v); };
-    el.addEventListener('click', e => { if (e.target.dataset.v) set(e.target.dataset.v); });
-    set(value);
-    return set;
-  }
-  let setAgent, setMode;
+  document.querySelectorAll('[data-icon]').forEach((el) => { el.outerHTML = icon(el.dataset.icon, el.dataset.cls || ''); });
+  $('headIcon').innerHTML = icon('bot');
 
-  function opt(value, label, group) {
-    const o = document.createElement('option'); o.value = value; o.textContent = label; return o;
+  function setAgent(v) {
+    agent = v;
+    document.querySelectorAll('[data-agent]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.agent === v)));
   }
+  function setMode(v) {
+    mode = v;
+    document.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.mode === v)));
+    $('newBox').hidden = v !== 'new';
+    $('existingBox').hidden = v !== 'existing';
+  }
+  document.querySelectorAll('[data-agent]').forEach((b) => b.addEventListener('click', () => setAgent(b.dataset.agent)));
+  document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
+
+  function opt(value, label) { const o = document.createElement('option'); o.value = value; o.textContent = label; return o; }
+  function currentRepo() { return repos.find((x) => x.root === $('repo').value) || repos[0]; }
   function fillBranches() {
-    const r = repos.find(x => x.root === $('repo').value) || repos[0];
+    const r = currentRepo();
     if (!r) return;
     for (const id of ['base', 'existing']) {
       const sel = $(id); const prev = sel.value; sel.innerHTML = '';
       const gl = document.createElement('optgroup'); gl.label = 'Locais';
-      r.local.forEach(b => gl.appendChild(opt(b, b + (b === r.current ? '  (atual)' : ''))));
+      r.local.forEach((b) => gl.appendChild(opt(b, b + (b === r.current ? '  (atual)' : ''))));
       sel.appendChild(gl);
       if (r.remote.length) {
         const gr = document.createElement('optgroup'); gr.label = 'Remotas';
-        r.remote.forEach(b => gr.appendChild(opt(b, b)));
+        r.remote.forEach((b) => gr.appendChild(opt(b, b)));
         sel.appendChild(gr);
       }
       sel.value = prev && [...r.local, ...r.remote].includes(prev) ? prev : (r.current || r.local[0] || '');
     }
+    updatePreview();
   }
   function slug(t) {
-    return t.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/,'') || 'tarefa';
+    return t.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'tarefa';
   }
-  function updatePlaceholder() {
-    $('newBranch').placeholder = (defaults.prefix || 'ai/') + slug($('title').value || 'tarefa') + '  (provisório)';
+  function updatePreview() {
+    const auto = (defaults.prefix || 'ai/') + slug($('title').value || 'tarefa');
+    $('newBranch').placeholder = auto;
+    const typed = $('newBranch').value.trim();
+    $('preview').innerHTML = icon('branch', 'xs') + (typed
+      ? 'Cria <code>' + esc(typed) + '</code> a partir de <code>' + esc($('base').value) + '</code>'
+      : 'Nome provisório <code>' + esc(auto) + '</code>. A IA sugere um nome descritivo ao terminar.');
+  }
+  function updateCounter() {
+    const n = $('prompt').value.trim().length;
+    $('counter').textContent = n ? n + ' caracteres' : '';
   }
 
+  function showError(msg) {
+    $('err').hidden = !msg;
+    $('err').innerHTML = msg ? icon('alert', 'sm') + '<span>' + esc(msg) + '</span>' : '';
+  }
   function submit(keepOpen) {
-    $('err').textContent = '';
+    let bad = null;
+    for (const id of ['title', 'prompt']) {
+      const empty = !$(id).value.trim();
+      $(id).setAttribute('aria-invalid', String(empty));
+      if (empty && !bad) bad = id;
+    }
+    if (bad) { showError(bad === 'title' ? 'Dê um título para a tarefa.' : 'Descreva o que o agente deve fazer.'); $(bad).focus(); return; }
+    showError('');
     vscode.postMessage({
       type: 'submit', keepOpen,
       title: $('title').value, prompt: $('prompt').value, agent,
@@ -326,35 +395,34 @@ export class NewTaskPanel {
     });
   }
 
-  $('f').addEventListener('submit', e => { e.preventDefault(); submit(false); });
+  $('f').addEventListener('submit', (e) => { e.preventDefault(); submit(false); });
   $('addMore').addEventListener('click', () => submit(true));
-  document.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submit(false); } });
+  document.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submit(false); } });
   $('repo').addEventListener('change', fillBranches);
-  $('title').addEventListener('input', updatePlaceholder);
+  $('base').addEventListener('change', updatePreview);
+  $('newBranch').addEventListener('input', updatePreview);
+  $('title').addEventListener('input', () => { updatePreview(); $('title').removeAttribute('aria-invalid'); });
+  $('prompt').addEventListener('input', () => { updateCounter(); $('prompt').removeAttribute('aria-invalid'); });
 
   window.addEventListener('message', ({ data }) => {
     if (data.type === 'init') {
       repos = data.repos; defaults = data.defaults;
       $('repo').innerHTML = '';
-      repos.forEach(r => $('repo').appendChild(opt(r.root, r.name + ' — ' + r.root)));
+      repos.forEach((r) => $('repo').appendChild(opt(r.root, r.name + ' — ' + r.root)));
       $('repoBox').hidden = repos.length < 2;
       fillBranches();
-      setAgent = seg('agent', defaults.agent, v => agent = v);
-      setMode = seg('mode', 'new', v => { mode = v; $('newBox').hidden = v !== 'new'; $('existingBox').hidden = v !== 'existing'; });
+      setAgent(defaults.agent);
+      setMode('new');
       $('useWorktree').checked = !!defaults.useWorktree;
-      updatePlaceholder();
+      updatePreview();
     } else if (data.type === 'repos') {
       repos = data.repos; fillBranches();
     } else if (data.type === 'error') {
-      $('err').textContent = data.message;
+      showError(data.message);
     } else if (data.type === 'reset') {
       $('title').value = ''; $('prompt').value = ''; $('newBranch').value = '';
-      updatePlaceholder(); vscode.postMessage({ type: 'refresh' }); $('title').focus();
+      updatePreview(); updateCounter(); vscode.postMessage({ type: 'refresh' }); $('title').focus();
     }
   });
   vscode.postMessage({ type: 'ready' });
-</script>
-</body>
-</html>`;
-  }
-}
+`;

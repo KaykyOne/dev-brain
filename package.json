@@ -2,7 +2,7 @@
   "name": "agent-tasks",
   "displayName": "Agent Tasks — fila de tarefas para Claude e Codex",
   "description": "Cadastre tarefas, escolha a branch e deixe Claude Code ou Codex executarem em fila, cada uma na sua branch/worktree. Notifica quando termina.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "kaykyzioti",
   "license": "MIT",
   "engines": {
@@ -29,60 +29,120 @@
     "views": {
       "agentTasks": [
         {
+          "type": "webview",
           "id": "agentTasks.queue",
           "name": "Fila de tarefas"
         }
       ]
     },
-    "viewsWelcome": [
+    "commands": [
       {
-        "view": "agentTasks.queue",
-        "contents": "Nenhuma tarefa ainda.\n[Nova tarefa](command:agentTasks.newTask)\nCada tarefa roda o Claude Code ou o Codex numa branch própria, uma depois da outra."
+        "command": "agentTasks.newTask",
+        "title": "Nova tarefa",
+        "category": "Agent Tasks",
+        "icon": "$(add)"
+      },
+      {
+        "command": "agentTasks.pause",
+        "title": "Pausar fila",
+        "category": "Agent Tasks",
+        "icon": "$(debug-pause)"
+      },
+      {
+        "command": "agentTasks.resume",
+        "title": "Retomar fila",
+        "category": "Agent Tasks",
+        "icon": "$(play)"
+      },
+      {
+        "command": "agentTasks.clearFinished",
+        "title": "Limpar concluídas",
+        "category": "Agent Tasks",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "agentTasks.openLog",
+        "title": "Ver log",
+        "category": "Agent Tasks",
+        "icon": "$(output)"
+      },
+      {
+        "command": "agentTasks.showDiff",
+        "title": "Ver alterações",
+        "category": "Agent Tasks",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "agentTasks.openWorktree",
+        "title": "Abrir worktree em nova janela",
+        "category": "Agent Tasks",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "agentTasks.cancel",
+        "title": "Cancelar",
+        "category": "Agent Tasks",
+        "icon": "$(stop-circle)"
+      },
+      {
+        "command": "agentTasks.retry",
+        "title": "Rodar de novo",
+        "category": "Agent Tasks",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agentTasks.delete",
+        "title": "Excluir",
+        "category": "Agent Tasks",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "agentTasks.moveUp",
+        "title": "Subir na fila",
+        "category": "Agent Tasks",
+        "icon": "$(arrow-up)"
+      },
+      {
+        "command": "agentTasks.moveDown",
+        "title": "Descer na fila",
+        "category": "Agent Tasks",
+        "icon": "$(arrow-down)"
       }
     ],
-    "commands": [
-      { "command": "agentTasks.newTask", "title": "Nova tarefa", "category": "Agent Tasks", "icon": "$(add)" },
-      { "command": "agentTasks.pause", "title": "Pausar fila", "category": "Agent Tasks", "icon": "$(debug-pause)" },
-      { "command": "agentTasks.resume", "title": "Retomar fila", "category": "Agent Tasks", "icon": "$(play)" },
-      { "command": "agentTasks.clearFinished", "title": "Limpar concluídas", "category": "Agent Tasks", "icon": "$(clear-all)" },
-      { "command": "agentTasks.openLog", "title": "Ver log", "category": "Agent Tasks", "icon": "$(output)" },
-      { "command": "agentTasks.showDiff", "title": "Ver alterações", "category": "Agent Tasks", "icon": "$(diff)" },
-      { "command": "agentTasks.openWorktree", "title": "Abrir worktree em nova janela", "category": "Agent Tasks", "icon": "$(folder-opened)" },
-      { "command": "agentTasks.cancel", "title": "Cancelar", "category": "Agent Tasks", "icon": "$(stop-circle)" },
-      { "command": "agentTasks.retry", "title": "Rodar de novo", "category": "Agent Tasks", "icon": "$(refresh)" },
-      { "command": "agentTasks.delete", "title": "Excluir", "category": "Agent Tasks", "icon": "$(trash)" },
-      { "command": "agentTasks.moveUp", "title": "Subir na fila", "category": "Agent Tasks", "icon": "$(arrow-up)" },
-      { "command": "agentTasks.moveDown", "title": "Descer na fila", "category": "Agent Tasks", "icon": "$(arrow-down)" }
-    ],
     "menus": {
-      "view/title": [
-        { "command": "agentTasks.newTask", "when": "view == agentTasks.queue", "group": "navigation@1" },
-        { "command": "agentTasks.pause", "when": "view == agentTasks.queue && !agentTasks.paused", "group": "navigation@2" },
-        { "command": "agentTasks.resume", "when": "view == agentTasks.queue && agentTasks.paused", "group": "navigation@2" },
-        { "command": "agentTasks.clearFinished", "when": "view == agentTasks.queue", "group": "navigation@3" }
-      ],
-      "view/item/context": [
-        { "command": "agentTasks.moveUp", "when": "viewItem == task.queued", "group": "inline@1" },
-        { "command": "agentTasks.moveDown", "when": "viewItem == task.queued", "group": "inline@2" },
-        { "command": "agentTasks.cancel", "when": "viewItem =~ /^task\\.(queued|running)$/", "group": "inline@3" },
-        { "command": "agentTasks.showDiff", "when": "viewItem =~ /^task\\.(done|failed|cancelled)$/", "group": "inline@1" },
-        { "command": "agentTasks.retry", "when": "viewItem =~ /^task\\.(failed|cancelled|done)$/", "group": "inline@2" },
-        { "command": "agentTasks.openLog", "when": "viewItem =~ /^task\\./", "group": "1_view@1" },
-        { "command": "agentTasks.showDiff", "when": "viewItem =~ /^task\\.(running|done|failed|cancelled)$/", "group": "1_view@2" },
-        { "command": "agentTasks.openWorktree", "when": "viewItem =~ /^task\\.(running|done|failed|cancelled)$/", "group": "1_view@3" },
-        { "command": "agentTasks.retry", "when": "viewItem =~ /^task\\.(failed|cancelled|done)$/", "group": "2_actions@1" },
-        { "command": "agentTasks.cancel", "when": "viewItem =~ /^task\\.(queued|running)$/", "group": "2_actions@2" },
-        { "command": "agentTasks.delete", "when": "viewItem =~ /^task\\.(queued|done|failed|cancelled)$/", "group": "2_actions@3" }
-      ],
       "commandPalette": [
-        { "command": "agentTasks.openLog", "when": "false" },
-        { "command": "agentTasks.showDiff", "when": "false" },
-        { "command": "agentTasks.openWorktree", "when": "false" },
-        { "command": "agentTasks.cancel", "when": "false" },
-        { "command": "agentTasks.retry", "when": "false" },
-        { "command": "agentTasks.delete", "when": "false" },
-        { "command": "agentTasks.moveUp", "when": "false" },
-        { "command": "agentTasks.moveDown", "when": "false" }
+        {
+          "command": "agentTasks.openLog",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.showDiff",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.openWorktree",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.cancel",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.retry",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.delete",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.moveUp",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.moveDown",
+          "when": "false"
+        }
       ]
     },
     "configuration": {
@@ -90,7 +150,10 @@
       "properties": {
         "agentTasks.defaultAgent": {
           "type": "string",
-          "enum": ["claude", "codex"],
+          "enum": [
+            "claude",
+            "codex"
+          ],
           "default": "claude",
           "description": "Agente selecionado por padrão ao criar uma tarefa."
         },
@@ -144,7 +207,13 @@
         },
         "agentTasks.claude.permissionMode": {
           "type": "string",
-          "enum": ["auto", "acceptEdits", "bypassPermissions", "dontAsk", "plan"],
+          "enum": [
+            "auto",
+            "acceptEdits",
+            "bypassPermissions",
+            "dontAsk",
+            "plan"
+          ],
           "enumDescriptions": [
             "O Claude decide sozinho, com checagens de segurança (recomendado).",
             "Só aceita edições de arquivo; comandos no shell são negados.",
@@ -157,7 +226,9 @@
         },
         "agentTasks.claude.extraArgs": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "markdownDescription": "Argumentos extras para o `claude` (ex.: `[\"--model\", \"opus\"]`)."
         },
@@ -168,7 +239,12 @@
         },
         "agentTasks.codex.sandbox": {
           "type": "string",
-          "enum": ["workspace-write", "read-only", "danger-full-access", "bypass"],
+          "enum": [
+            "workspace-write",
+            "read-only",
+            "danger-full-access",
+            "bypass"
+          ],
           "enumDescriptions": [
             "Pode escrever no diretório da tarefa (recomendado).",
             "Somente leitura.",
@@ -180,7 +256,9 @@
         },
         "agentTasks.codex.extraArgs": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "markdownDescription": "Argumentos extras para o `codex exec` (ex.: `[\"-m\", \"gpt-5.5\"]`)."
         }
@@ -188,7 +266,7 @@
     }
   },
   "scripts": {
-    "compile": "tsc -p .",
+    "compile": "rm -rf out && tsc -p .",
     "watch": "tsc -watch -p .",
     "vscode:prepublish": "npm run compile",
     "package": "vsce package --no-dependencies --allow-missing-repository -o agent-tasks.vsix"
