@@ -17,6 +17,30 @@ export interface TaskAttachment {
   path?: string;
 }
 
+/** Estado de um repositório do workspace durante/depois da execução. */
+export interface RepoState {
+  /** Caminho relativo à raiz do workspace ('.' quando o workspace é o próprio repositório). */
+  rel: string;
+  /** Repositório original (onde ficam as branches). */
+  root: string;
+  /** Onde o agente vê este repositório (worktree da tarefa ou o próprio checkout). */
+  dir: string;
+  /** dir é um worktree criado pela tarefa. */
+  worktree: boolean;
+  /** A branch foi criada pela tarefa neste repositório. */
+  created: boolean;
+  baseRef?: string;
+  /** Branch em que o checkout estava antes (para devolver ao remover uma branch vazia sem worktree). */
+  previousBranch?: string;
+  startCommit?: string;
+  wasClean?: boolean;
+  fresh?: boolean;
+  /** O agente alterou este repositório (commits ou arquivos). */
+  touched?: boolean;
+  /** Branch vazia removida no fim (repositório não alterado). */
+  dropped?: boolean;
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -46,8 +70,10 @@ export interface Task {
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;
-  /** Diretório onde o agente rodou. */
+  /** Diretório onde o agente rodou (pasta da tarefa num workspace com vários repositórios). */
   cwd?: string;
+  /** Repositórios do workspace e o estado de cada um. */
+  repoStates?: RepoState[];
   /** Worktree criado/usado pela tarefa (ausente se rodou no checkout principal). */
   worktreePath?: string;
   /** Commit em que a branch estava antes do agente começar. */

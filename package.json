@@ -2,7 +2,7 @@
   "name": "agent-tasks",
   "displayName": "Agent Tasks — fila de tarefas para Claude e Codex",
   "description": "Fila de tarefas para Claude Code e Codex: cadastre no VS Code ou no DevBrain, com anexos, e o agente executa numa branch própria e avisa quando terminar.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "kaykyzioti",
   "license": "MIT",
   "engines": {

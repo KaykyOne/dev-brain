@@ -88,6 +88,8 @@ export class QueueViewProvider implements vscode.WebviewViewProvider {
       remote: !!t.remote,
       runner: t.runner ?? '',
       attachments: t.attachments.length,
+      touchedRepos: (t.repoStates ?? []).filter((r) => r.rel !== '.' && r.touched).map((r) => r.rel),
+      repoCount: (t.repoStates ?? []).filter((r) => r.rel !== '.').length,
       cancelRequested: !!t.cancelRequested,
       status: t.status,
       position: t.status === 'queued' ? ++pos : 0,
@@ -273,6 +275,8 @@ const SCRIPT = /* js */ `
         '<span class="badge secondary">' + icon(t.agentId === 'codex' ? 'terminal' : 'sparkles', 'xs') + '<span>' + esc(t.agent) + '</span></span>' +
         '<span class="badge outline branch">' + icon('branch', 'xs') + '<span>' + esc(t.branch) + '</span></span>' +
         (t.repo ? '<span class="badge outline"><span>' + esc(t.repo) + '</span></span>' : '') +
+        (t.touchedRepos && t.touchedRepos.length ? '<span class="badge outline" title="Repositórios alterados">' + icon('layers', 'xs') + '<span>' + esc(t.touchedRepos.join(', ')) + '</span></span>'
+          : t.repoCount > 1 && t.status !== 'queued' ? '<span class="badge outline">' + icon('layers', 'xs') + '<span>' + t.repoCount + ' repos</span></span>' : '') +
         (t.attachments ? '<span class="badge outline">' + icon('paperclip', 'xs') + '<span>' + t.attachments + '</span></span>' : '') +
         (t.cancelRequested && t.status === 'running' ? '<span class="badge destructive"><span>cancelando…</span></span>' : '') +
         (t.status === 'running' && !t.local && t.runner ? '<span class="runner">em ' + esc(t.runner) + '</span>' : '') +

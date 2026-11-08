@@ -2,6 +2,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { currentBranch, isValidBranchName, listBranches } from './git';
 import { workspaceRepoRoots } from './projects';
+import { findRepos } from './workspace';
 import { TaskQueueApi } from './queueApi';
 import { AgentId } from './types';
 import { mediaRoot, page } from './webviewHtml';
@@ -16,6 +17,10 @@ interface RepoInfo {
   remote: string[];
   /** Projeto do DevBrain associado (modo DevBrain). */
   project?: string;
+  /** Repositórios dentro da pasta (vazio quando a pasta é o próprio repositório). */
+  repos: string[];
+  /** Branches que existem só em alguns repositórios: nome → em quantos. */
+  coverage: Record<string, number>;
 }
 
 interface SubmitMsg {
@@ -33,14 +38,39 @@ interface SubmitMsg {
   attachments: { name: string; mimeType: string; data: string }[];
 }
 
+/** Workspaces abertos (um repositório, ou uma pasta pai de vários) com a união das branches. */
 async function workspaceRepos(queue: TaskQueueApi): Promise<RepoInfo[]> {
   const projectOf = new Map((queue.connection().projects ?? []).map((p) => [p.repoRoot, p.slug]));
-  const repos: RepoInfo[] = [];
+  const result: RepoInfo[] = [];
   for (const root of await workspaceRepoRoots()) {
-    const { local, remote } = await listBranches(root);
-    repos.push({ root, name: path.basename(root), current: await currentBranch(root), local, remote, project: projectOf.get(root) });
+    const rels = await findRepos(root);
+    const local = new Map<string, number>();
+    const remote = new Set<string>();
+    const currents = new Map<string, number>();
+    for (const rel of rels) {
+      const dir = path.resolve(root, rel);
+      const b = await listBranches(dir);
+      b.local.forEach((name) => local.set(name, (local.get(name) ?? 0) + 1));
+      b.remote.forEach((name) => remote.add(name));
+      const cur = await currentBranch(dir);
+      if (cur) {
+        currents.set(cur, (currents.get(cur) ?? 0) + 1);
+      }
+    }
+    // Branch atual mais comum entre os repositórios.
+    const current = [...currents].sort((a, b) => b[1] - a[1])[0]?.[0];
+    result.push({
+      root,
+      name: path.basename(root),
+      current,
+      local: [...local.keys()],
+      remote: [...remote],
+      project: projectOf.get(root),
+      repos: rels.filter((r) => r !== '.'),
+      coverage: Object.fromEntries([...local].filter(([, n]) => n < rels.length)),
+    });
   }
-  return repos;
+  return result;
 }
 
 export class NewTaskPanel {
@@ -141,7 +171,7 @@ export class NewTaskPanel {
       throw new Error('Repositório inválido.');
     }
     if (this.queue.connection().mode === 'devbrain' && !repo.project) {
-      throw new Error(`O repositório ${repo.name} não está associado a um projeto do DevBrain.`);
+      throw new Error(`A pasta ${repo.name} não está associada a um projeto do DevBrain.`);
     }
 
     const branch = (m.branchMode === 'existing' ? m.existing : m.newBranch).trim();
@@ -149,11 +179,11 @@ export class NewTaskPanel {
       throw new Error('Escolha uma branch.');
     }
     if (m.branchMode === 'new' && branch) {
-      if (!(await isValidBranchName(repo.root, branch))) {
+      if (!(await isValidBranchName(path.resolve(repo.root, repo.repos[0] ?? '.'), branch))) {
         throw new Error(`"${branch}" não é um nome de branch válido.`);
       }
       if (repo.local.includes(branch)) {
-        throw new Error(`A branch "${branch}" já existe. Use "Branch existente" ou escolha outro nome.`);
+        throw new Error(`A branch "${branch}" já existe${repo.repos.length ? ' em algum dos repositórios' : ''}. Use "Branch existente" ou escolha outro nome.`);
       }
     }
 
@@ -231,6 +261,8 @@ const FORM_CSS = /* css */ `
   .project-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--muted-foreground); }
   .project-row .badge { font-size: 12px; }
   .project-row .btn { margin-left: auto; }
+  .repos-row { gap: 6px; }
+  .repos-row .hint-inline { flex-basis: 100%; font-size: 12px; padding-left: 22px; }
   .alert.warn { border-color: color-mix(in oklch, var(--warning) 40%, transparent); background: color-mix(in oklch, var(--warning) 8%, transparent); }
   .alert.warn .icon { color: var(--warning); }
   @media (max-width: 560px) { .field-row, .choice-grid, .files { grid-template-columns: 1fr; } .footer-hint { display: none; } }
@@ -253,6 +285,7 @@ const FORM_BODY = /* html */ `
     </div>
 
     <div class="project-row" id="projectRow" hidden></div>
+    <div class="project-row repos-row" id="reposRow" hidden></div>
 
     <div class="field">
       <label class="label" for="title">Título</label>
@@ -412,7 +445,18 @@ const FORM_SCRIPT = /* js */ `
     if (b) { files.splice(Number(b.dataset.remove), 1); renderFiles(); showError(''); }
   });
 
+  function updateRepos() {
+    const r = currentRepo();
+    const el = $('reposRow');
+    if (!r || !r.repos.length) { el.hidden = true; return; }
+    el.hidden = false;
+    el.innerHTML = icon('layers', 'sm') + '<span>' + r.repos.length + ' repositórios nesta pasta:</span>' +
+      r.repos.map((x) => '<span class="badge outline mono">' + esc(x) + '</span>').join('') +
+      '<span class="hint-inline">a mesma branch é usada em todos; os que o agente não alterar ficam sem branch nova</span>';
+  }
+
   function updateProject() {
+    updateRepos();
     const row = $('projectRow');
     if (queueMode !== 'devbrain') { row.hidden = true; return; }
     const r = currentRepo();
@@ -433,7 +477,8 @@ const FORM_SCRIPT = /* js */ `
     for (const id of ['base', 'existing']) {
       const sel = $(id); const prev = sel.value; sel.innerHTML = '';
       const gl = document.createElement('optgroup'); gl.label = 'Locais';
-      r.local.forEach((b) => gl.appendChild(opt(b, b + (b === r.current ? '  (atual)' : ''))));
+      const total = r.repos.length;
+      r.local.forEach((b) => gl.appendChild(opt(b, b + (b === r.current ? '  (atual)' : '') + (total && r.coverage[b] ? '  (em ' + r.coverage[b] + ' de ' + total + ' repos)' : ''))));
       sel.appendChild(gl);
       if (r.remote.length) {
         const gr = document.createElement('optgroup'); gr.label = 'Remotas';

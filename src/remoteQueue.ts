@@ -26,6 +26,7 @@ interface LocalMeta {
   branch?: string;
   exitCode?: number | null;
   attachmentPaths?: Record<string, string>;
+  repoStates?: Task['repoStates'];
 }
 
 export const runnerName = () =>
@@ -180,6 +181,7 @@ export class RemoteTaskQueue implements TaskQueueApi {
       startCommit: task.startCommit,
       branch: task.branch,
       exitCode: task.exitCode,
+      repoStates: task.repoStates,
       ...extra,
     };
     void this.ctx.workspaceState.update(META_KEY, all);
@@ -215,6 +217,7 @@ export class RemoteTaskQueue implements TaskQueueApi {
       cwd: meta?.cwd,
       worktreePath: meta?.worktreePath,
       startCommit: meta?.startCommit,
+      repoStates: meta?.repoStates,
       logPath: meta?.logPath ?? path.join(this.dirs.logDir, `${rt.id}.log`),
       summary: rt.summary ?? undefined,
       error: rt.error ?? undefined,

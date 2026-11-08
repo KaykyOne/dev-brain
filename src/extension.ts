@@ -9,7 +9,7 @@ import { LocalTaskQueue } from './queue';
 import { TaskQueueApi } from './queueApi';
 import { RemoteTaskQueue } from './remoteQueue';
 import { QueueViewProvider } from './sidebarView';
-import { Task } from './types';
+import { RepoState, Task } from './types';
 
 const TOKEN_SECRET = 'agentTasks.devbrain.token';
 
@@ -128,10 +128,18 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     }
     await queue.remove(t.id);
     if (pick === 'Excluir e remover worktree' && t.worktreePath) {
-      try {
-        await git(t.repoRoot, ['worktree', 'remove', '--force', t.worktreePath]);
-      } catch (e) {
-        void vscode.window.showErrorMessage(`Não consegui remover o worktree: ${(e as Error).message}`);
+      // Um worktree por repositório (pasta pai) ou um só (repositório único).
+      const trees = t.repoStates?.filter((s) => s.worktree && !s.dropped) ?? [];
+      const targets = trees.length ? trees.map((s) => ({ root: s.root, dir: s.dir })) : [{ root: t.repoRoot, dir: t.worktreePath }];
+      for (const { root, dir } of targets) {
+        try {
+          await git(root, ['worktree', 'remove', '--force', dir]);
+        } catch (e) {
+          void vscode.window.showErrorMessage(`Não consegui remover o worktree ${dir}: ${(e as Error).message}`);
+        }
+      }
+      if (trees.length) {
+        fs.rmSync(t.worktreePath, { recursive: true, force: true });
       }
     }
   });
@@ -156,21 +164,39 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     if (!t) {
       return;
     }
-    const cwd = t.cwd && fs.existsSync(t.cwd) ? t.cwd : t.repoRoot;
-    let diff: string;
-    if (t.startCommit && t.branch) {
-      // Commits da tarefa + o que ficou sem commit no diretório dela.
-      const committed = (await tryGit(cwd, ['diff', `${t.startCommit}..${t.branch}`])) ?? '';
-      const pending = cwd !== t.repoRoot || t.status === 'running' ? (await tryGit(cwd, ['diff', 'HEAD'])) ?? '' : '';
-      const log = (await tryGit(cwd, ['log', '--oneline', `${t.startCommit}..${t.branch}`])) ?? '';
-      diff =
-        `# ${t.title} — ${t.branch}\n# Commits:\n${log.replace(/^/gm, '#   ')}\n` +
-        committed +
-        (pending ? `\n# --- Alterações não commitadas ---\n${pending}` : '');
-    } else {
-      diff = '# A tarefa ainda não começou nesta máquina.\n';
+    // Workspaces com vários repositórios guardam o estado de cada um; tarefas antigas, só cwd/startCommit.
+    const states: RepoState[] = t.repoStates?.length
+      ? t.repoStates
+      : t.startCommit
+        ? [{ rel: '.', root: t.repoRoot, dir: t.cwd ?? t.repoRoot, worktree: !!t.worktreePath, created: !!t.createBranch, startCommit: t.startCommit }]
+        : [];
+    if (!states.length || !t.branch) {
+      void vscode.window.showInformationMessage('A tarefa ainda não começou nesta máquina.');
+      return;
     }
-    if (!diff.trim()) {
+    const multi = states.length > 1 || states[0].rel !== '.';
+    const parts: string[] = [`# ${t.title} — ${t.branch}`];
+    for (const st of states) {
+      if (st.dropped || !st.startCommit) {
+        continue;
+      }
+      const dir = fs.existsSync(st.dir) ? st.dir : st.root;
+      const committed = (await tryGit(dir, ['diff', `${st.startCommit}..${t.branch}`])) ?? '';
+      const pending = st.worktree || t.status === 'running' ? (await tryGit(dir, ['diff', 'HEAD'])) ?? '' : '';
+      if (!committed && !pending && multi) {
+        continue;
+      }
+      const log = (await tryGit(dir, ['log', '--oneline', `${st.startCommit}..${t.branch}`])) ?? '';
+      if (multi) {
+        parts.push(`\n# ===== ${st.rel} =====`);
+      }
+      parts.push(`# Commits:\n${log.replace(/^/gm, '#   ')}`, committed);
+      if (pending) {
+        parts.push(`# --- Alterações não commitadas ---\n${pending}`);
+      }
+    }
+    const diff = parts.join('\n');
+    if (parts.length === 1 || !diff.replace(/^#.*$/gm, '').trim()) {
       void vscode.window.showInformationMessage('Nenhuma alteração.');
       return;
     }
@@ -293,7 +319,7 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     }
     const roots = await workspaceRepoRoots();
     if (!roots.length) {
-      void vscode.window.showWarningMessage('Abra uma pasta que seja um repositório git.');
+      void vscode.window.showWarningMessage('Abra uma pasta que seja um repositório git (ou que contenha repositórios).');
       return;
     }
     const root =
@@ -302,14 +328,14 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
         : (
             await vscode.window.showQuickPick(
               roots.map((r) => ({ label: path.basename(r), description: r, root: r })),
-              { title: 'Qual repositório?' },
+              { title: 'Qual pasta?' },
             )
           )?.root;
     if (!root) {
       return;
     }
     const projects = await new DevBrainClient(url, token).projects();
-    const detected = detectSlug(root);
+    const detected = await detectSlug(root);
     const pick = await vscode.window.showQuickPick(
       [
         ...projects.map((p) => ({

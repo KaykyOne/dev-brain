@@ -15,6 +15,19 @@ Cada tarefa roda, por padrão, num **git worktree isolado**, então seu checkout
 
 Ao terminar, as alterações que ficaram pendentes são commitadas na branch da tarefa (`agentTasks.autoCommit`). A extensão nunca faz push.
 
+## Vários repositórios num projeto (pasta pai)
+
+Abra o VS Code na pasta que contém os repositórios (ex.: `loja/` com `front/`, `back/`, `admin/`...). A extensão
+encontra os repositórios até 2 níveis abaixo e trata a pasta como um workspace só:
+
+- a tarefa usa **a mesma branch em todos os repositórios**, cada um partindo da sua própria branch base;
+- o agente roda na pasta pai e enxerga todos os repositórios (os arquivos soltos da pasta, como `AGENTS.md`, vão junto);
+- no fim, cada repositório alterado ganha o seu commit. Nos que o agente **não** alterou, a branch criada é removida;
+- "Ver alterações" mostra o diff separado por repositório.
+
+No DevBrain, a pasta pai corresponde a **um projeto**: o slug vem do `AGENTS.md` da pasta pai ou, se ela não tiver,
+dos repositórios dentro dela (quando todos indicam o mesmo projeto).
+
 ## Anexos
 
 Dá para anexar imagens e arquivos às instruções: arraste para a área de anexos, **cole um print com Ctrl+V** no campo de

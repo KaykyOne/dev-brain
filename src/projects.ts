@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { repoRoot } from './git';
+import { findRepos, workspaceRootFor } from './workspace';
 
 const MAP_KEY = 'agentTasks.projectMap';
 
@@ -16,10 +16,10 @@ export function slugFromInstructions(text: string): string | undefined {
   )?.toLowerCase();
 }
 
-export function detectSlug(root: string): string | undefined {
+function slugIn(dir: string): string | undefined {
   for (const file of INSTRUCTION_FILES) {
     try {
-      const slug = slugFromInstructions(fs.readFileSync(path.join(root, file), 'utf8'));
+      const slug = slugFromInstructions(fs.readFileSync(path.join(dir, file), 'utf8'));
       if (slug) {
         return slug;
       }
@@ -30,10 +30,25 @@ export function detectSlug(root: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Slug do projeto: o AGENTS.md/CLAUDE.md da raiz do workspace; numa pasta pai sem ele, o slug que os
+ * repositórios dentro dela indicam (se todos que indicam concordarem).
+ */
+export async function detectSlug(root: string): Promise<string | undefined> {
+  const own = slugIn(root);
+  if (own) {
+    return own;
+  }
+  const repos = (await findRepos(root)).filter((rel) => rel !== '.');
+  const slugs = new Set(repos.map((rel) => slugIn(path.join(root, rel))).filter((s): s is string => !!s));
+  return slugs.size === 1 ? [...slugs][0] : undefined;
+}
+
+/** Raízes de workspace das pastas abertas: um repositório, ou uma pasta pai de vários. */
 export async function workspaceRepoRoots(): Promise<string[]> {
   const roots = new Set<string>();
   for (const f of vscode.workspace.workspaceFolders ?? []) {
-    const r = await repoRoot(f.uri.fsPath);
+    const r = await workspaceRootFor(f.uri.fsPath);
     if (r) {
       roots.add(r);
     }
@@ -61,7 +76,7 @@ export async function resolveProjects(ctx: vscode.ExtensionContext): Promise<Map
   const saved = savedProjectMap(ctx);
   const map = new Map<string, string>();
   for (const root of await workspaceRepoRoots()) {
-    const slug = saved[root] ?? detectSlug(root);
+    const slug = saved[root] ?? (await detectSlug(root));
     if (slug && !map.has(slug)) {
       map.set(slug, root);
     }
