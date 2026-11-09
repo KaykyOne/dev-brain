@@ -9,7 +9,7 @@ import { resolveProjects } from './projects';
 import { storageDirs } from './queue';
 import { ConnectionInfo, TaskQueueApi } from './queueApi';
 import { RunResult } from './runner';
-import { NewTaskInput, Task } from './types';
+import { NewTaskInput, Task, TaskEdit } from './types';
 
 const META_KEY = 'agentTasks.remoteMeta';
 const PAUSED_KEY = 'agentTasks.paused';
@@ -228,6 +228,14 @@ export class RemoteTaskQueue implements TaskQueueApi {
       runner: rt.runner ?? undefined,
       cancelRequested: rt.cancelRequested,
       source: rt.source,
+      planModel: rt.planModel ?? undefined,
+      execModel: rt.execModel ?? undefined,
+      planFirst: rt.planFirst,
+      plan: rt.plan ?? undefined,
+      sessionId: rt.sessionId ?? undefined,
+      hasSession: rt.hasSession,
+      isFollowUp: rt.isFollowUp,
+      messages: rt.messages?.map((m) => ({ role: m.role, content: m.content, at: Date.parse(m.createdAt), model: m.model ?? undefined })),
     };
   }
 
@@ -261,11 +269,22 @@ export class RemoteTaskQueue implements TaskQueueApi {
 
   private async start(rt: RemoteTask): Promise<void> {
     const task = this.toTask(rt);
-    task.repoRoot = this.projects.get(rt.project) ?? '';
+    // Continuação: as mensagens do usuário depois da última resposta do agente.
+    if (rt.sessionId && rt.messages?.length) {
+      const lastAgent = rt.messages.map((m) => m.role).lastIndexOf('agent');
+      const pending = rt.messages.slice(lastAgent + 1).filter((m) => m.role === 'user');
+      if (pending.length) {
+        task.followUp = {
+          content: pending.map((m) => m.content).join('\n\n'),
+          model: pending[pending.length - 1].model ?? undefined,
+        };
+      }
+    }
+    if (!task.followUp) task.repoRoot = this.projects.get(rt.project) ?? '';
     task.status = 'running';
     task.startedAt = Date.now();
     task.runner = this.runner;
-    task.useWorktree = vscode.workspace.getConfiguration('agentTasks').get('useWorktree', true);
+    if (!task.followUp) task.useWorktree = vscode.workspace.getConfiguration('agentTasks').get('useWorktree', true);
     this.live.set(task.id, task);
     this.tasks = [task, ...this.tasks.filter((t) => t.id !== task.id)];
     this.changed.fire();
@@ -314,6 +333,8 @@ export class RemoteTaskQueue implements TaskQueueApi {
           status: 'running',
           logTail: exec.logTail(),
           resultBranch: task.branch,
+          sessionId: task.sessionId,
+          plan: task.plan?.slice(0, 50_000),
         });
         if (cancelRequested && !task.cancelRequested) {
           task.cancelRequested = true;
@@ -342,6 +363,8 @@ export class RemoteTaskQueue implements TaskQueueApi {
     task.committed = result.committed;
     task.status = result.cancelled ? 'cancelled' : result.ok ? 'done' : 'failed';
     task.error = result.cancelled ? 'Cancelada' : result.error;
+    task.sessionId = result.sessionId ?? task.sessionId;
+    task.followUp = undefined;
     this.saveMeta(task);
 
     const report = {
@@ -352,6 +375,8 @@ export class RemoteTaskQueue implements TaskQueueApi {
       error: task.error?.slice(0, 5_000),
       logTail,
       committed: task.committed,
+      sessionId: task.sessionId,
+      plan: (result.plan ?? task.plan)?.slice(0, 50_000),
     };
     for (const wait of [0, 2000, 5000, 15000]) {
       await sleep(wait);
@@ -381,6 +406,9 @@ export class RemoteTaskQueue implements TaskQueueApi {
       throw new Error('Este repositório não está associado a um projeto do DevBrain.');
     }
     const rt = await this.client.create({
+      planModel: input.planModel,
+      execModel: input.execModel,
+      planFirst: input.planFirst,
       project: input.project,
       title: input.title,
       prompt: input.prompt,
@@ -400,6 +428,41 @@ export class RemoteTaskQueue implements TaskQueueApi {
     this.execs.get(id)?.cancel();
     await this.refresh();
     this.pump();
+  }
+
+  async edit(id: string, input: TaskEdit): Promise<void> {
+    await this.client.edit(id, input);
+    await this.refresh();
+  }
+
+  async followUp(id: string, content: string, model?: string): Promise<void> {
+    await this.client.message(id, content, model ?? '');
+    await this.refresh();
+    this.pump();
+  }
+
+  updateLocalState(id: string, patch: Pick<Task, 'cwd' | 'worktreePath' | 'repoStates'>): void {
+    const t = this.get(id);
+    if (t) {
+      Object.assign(t, patch);
+      this.saveMeta(t);
+      this.changed.fire();
+    }
+  }
+
+  async loadDetail(id: string): Promise<Task | undefined> {
+    const live = this.live.get(id);
+    try {
+      const detail = this.toTask(await this.client.get(id));
+      if (live) {
+        // Em execução aqui: o objeto local tem o estado mais novo; só traz a conversa.
+        live.messages = detail.messages;
+        return live;
+      }
+      return detail;
+    } catch {
+      return live ?? this.get(id);
+    }
   }
 
   async retry(id: string): Promise<void> {

@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { RunResult, TaskPatch, TaskRun } from './runner';
@@ -27,6 +28,38 @@ export function readRunnerSettings(worktreeRoot: string): RunnerSettings {
     branchPrefix: c.get('branchPrefix', 'ai/'),
   };
 }
+
+/** Lê o modelo padrão do Codex em ~/.codex/config.toml (para sugerir no formulário). */
+function codexConfigModel(): string | undefined {
+  try {
+    const text = fs.readFileSync(path.join(os.homedir(), '.codex', 'config.toml'), 'utf8');
+    return text.match(/^model\s*=\s*"([^"]+)"/m)?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Modelos padrão (planejamento/execução) e sugestões, por agente. */
+export function modelConfig() {
+  const c = vscode.workspace.getConfiguration('agentTasks');
+  const codexDefault = codexConfigModel();
+  const codexList = c.get<string[]>('codex.models', []);
+  return {
+    planFirst: c.get<boolean>('planFirst', false),
+    claude: {
+      plan: c.get<string>('claude.planModel', 'opus'),
+      exec: c.get<string>('claude.execModel', ''),
+      suggestions: c.get<string[]>('claude.models', ['opus', 'sonnet', 'haiku']),
+    },
+    codex: {
+      plan: c.get<string>('codex.planModel', ''),
+      exec: c.get<string>('codex.execModel', ''),
+      suggestions: [...new Set([...(codexDefault ? [codexDefault] : []), ...codexList])],
+    },
+  };
+}
+
+export const isValidModelName = (name: string) => /^[\w.:/\[\]-]*$/.test(name) && name.length <= 100;
 
 export const maxParallel = () =>
   Math.max(1, vscode.workspace.getConfiguration('agentTasks').get<number>('maxParallel', 1));

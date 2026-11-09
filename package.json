@@ -2,7 +2,7 @@
   "name": "agent-tasks",
   "displayName": "Agent Tasks — fila de tarefas para Claude e Codex",
   "description": "Fila de tarefas para Claude Code e Codex: cadastre no VS Code ou no DevBrain, com anexos, e o agente executa numa branch própria e avisa quando terminar.",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "publisher": "kaykyzioti",
   "license": "MIT",
   "engines": {
@@ -136,6 +136,30 @@
         "title": "Sincronizar",
         "category": "Agent Tasks",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "agentTasks.openChat",
+        "title": "Abrir conversa",
+        "category": "Agent Tasks",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "agentTasks.editTask",
+        "title": "Editar tarefa",
+        "category": "Agent Tasks",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "agentTasks.bringLocal",
+        "title": "Trazer a branch para o meu checkout",
+        "category": "Agent Tasks",
+        "icon": "$(repo-pull)"
+      },
+      {
+        "command": "agentTasks.removeCopy",
+        "title": "Apagar a cópia da tarefa (manter a branch)",
+        "category": "Agent Tasks",
+        "icon": "$(trash)"
       }
     ],
     "menus": {
@@ -174,6 +198,22 @@
         },
         {
           "command": "agentTasks.openInDevBrain",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.openChat",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.editTask",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.bringLocal",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.removeCopy",
           "when": "false"
         }
       ],
@@ -333,6 +373,51 @@
           "type": "string",
           "default": "",
           "description": "Nome desta máquina no DevBrain (padrão: hostname)."
+        },
+        "agentTasks.planFirst": {
+          "type": "boolean",
+          "default": false,
+          "description": "Marcar \"Planejar antes de executar\" por padrão nas tarefas novas."
+        },
+        "agentTasks.claude.planModel": {
+          "type": "string",
+          "default": "opus",
+          "markdownDescription": "Modelo do Claude Code para planejar e para **Refinar com IA** (alias ou id, ex.: `opus`). Vazio: padrão da CLI."
+        },
+        "agentTasks.claude.execModel": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Modelo do Claude Code para executar (ex.: `sonnet`, `haiku`). Vazio: padrão da CLI."
+        },
+        "agentTasks.claude.models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "opus",
+            "sonnet",
+            "haiku"
+          ],
+          "description": "Sugestões de modelo do Claude Code nos formulários."
+        },
+        "agentTasks.codex.planModel": {
+          "type": "string",
+          "default": "",
+          "description": "Modelo do Codex para planejar e refinar instruções. Vazio: padrão do ~/.codex/config.toml."
+        },
+        "agentTasks.codex.execModel": {
+          "type": "string",
+          "default": "",
+          "description": "Modelo do Codex para executar. Vazio: padrão do ~/.codex/config.toml."
+        },
+        "agentTasks.codex.models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Sugestões de modelo do Codex nos formulários (o padrão do ~/.codex/config.toml já entra)."
         }
       }
     }
@@ -341,7 +426,8 @@
     "compile": "rm -rf out && tsc -p .",
     "watch": "tsc -watch -p .",
     "vscode:prepublish": "npm run compile",
-    "package": "vsce package --no-dependencies --allow-missing-repository -o agent-tasks.vsix"
+    "package": "vsce package --no-dependencies --allow-missing-repository -o agent-tasks.vsix",
+    "test": "tsc -p . && node --test test/*.test.cjs"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

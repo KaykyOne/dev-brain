@@ -1,3 +1,4 @@
+import { TaskEdit } from './types';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -27,6 +28,15 @@ export interface RemoteTask {
   heartbeatAt: string | null;
   finishedAt: string | null;
   attachments: { id: string; name: string; mimeType: string; size: number }[];
+  planModel: string | null;
+  execModel: string | null;
+  planFirst: boolean;
+  hasSession: boolean;
+  isFollowUp: boolean;
+  // Só no detalhe (get, claim):
+  plan?: string | null;
+  sessionId?: string | null;
+  messages?: { id: string; role: 'user' | 'agent' | 'plan'; content: string; model: string | null; createdAt: string }[];
 }
 
 export interface RemoteProject {
@@ -44,6 +54,8 @@ export interface ProgressReport {
   error?: string;
   logTail?: string;
   committed?: boolean;
+  sessionId?: string;
+  plan?: string;
 }
 
 export class DevBrainError extends Error {
@@ -149,16 +161,32 @@ export class DevBrainClient {
     branchMode: string;
     branch: string;
     baseBranch: string;
+    planModel: string;
+    execModel: string;
+    planFirst: boolean;
     attachments: { name: string; mimeType: string; data: Buffer }[];
   }): Promise<RemoteTask> {
     const form = new FormData();
-    for (const key of ['project', 'title', 'prompt', 'agent', 'branchMode', 'branch', 'baseBranch'] as const) {
+    for (const key of ['project', 'title', 'prompt', 'agent', 'branchMode', 'branch', 'baseBranch', 'planModel', 'execModel'] as const) {
       form.set(key, input[key]);
     }
+    form.set('planFirst', String(input.planFirst));
     for (const file of input.attachments) {
       form.append('attachments', new Blob([new Uint8Array(file.data)], { type: file.mimeType }), file.name);
     }
     return (await this.request<{ task: RemoteTask }>('POST', '/api/tasks', form, 120_000)).task;
+  }
+
+  async edit(id: string, input: TaskEdit): Promise<void> {
+    await this.request('PUT', `/api/tasks/${id}`, input);
+  }
+
+  async get(id: string): Promise<RemoteTask> {
+    return (await this.request<{ task: RemoteTask }>('GET', `/api/tasks/${id}`)).task;
+  }
+
+  async message(id: string, content: string, model = ''): Promise<void> {
+    await this.request('POST', `/api/tasks/${id}/messages`, { content, model });
   }
 
   async claim(projects: string[], runner: string): Promise<RemoteTask | null> {

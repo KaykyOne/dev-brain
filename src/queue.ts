@@ -4,7 +4,8 @@ import * as vscode from 'vscode';
 import { Execution, maxParallel, readRunnerSettings, saveAttachments } from './executor';
 import { notifyFinished } from './notify';
 import { ConnectionInfo, TaskQueueApi } from './queueApi';
-import { NewTaskInput, Task } from './types';
+import { validateTaskEdit } from './taskEdit';
+import { NewTaskInput, Task, TaskEdit } from './types';
 
 const TASKS_KEY = 'agentTasks.tasks';
 const PAUSED_KEY = 'agentTasks.paused';
@@ -26,6 +27,14 @@ function upgrade(task: Task): Task {
   }
   task.attachments ??= [];
   return task;
+}
+
+/** Resposta do agente guardada na conversa (resumo, ou o motivo da falha). */
+export function agentReply(result: { ok: boolean; cancelled: boolean; summary?: string; error?: string }): string {
+  if (result.cancelled) {
+    return 'Execução cancelada.';
+  }
+  return result.ok ? result.summary || 'Concluído.' : `Falhou: ${result.error ?? 'erro desconhecido'}`;
 }
 
 /** Fila só desta janela, guardada no workspace (sem DevBrain). */
@@ -105,6 +114,10 @@ export class LocalTaskQueue implements TaskQueueApi {
       createdAt: Date.now(),
       logPath: path.join(this.dirs.logDir, `${id}.log`),
       attachments: saveAttachments(path.join(this.dirs.attachmentsDir, id), input.attachments),
+      planModel: input.planModel || undefined,
+      execModel: input.execModel || undefined,
+      planFirst: input.planFirst,
+      messages: [],
     };
     this.tasks.push(task);
     this.commit();
@@ -163,6 +176,13 @@ export class LocalTaskQueue implements TaskQueueApi {
       finishedAt: undefined,
       startedAt: undefined,
       autoNamedBranch: false,
+      // Rodar de novo começa uma conversa nova.
+      sessionId: undefined,
+      hasSession: false,
+      isFollowUp: false,
+      plan: undefined,
+      followUp: undefined,
+      messages: [],
     });
     // Continua na branch em que o trabalho ficou.
     if (t.branch) {
@@ -171,6 +191,48 @@ export class LocalTaskQueue implements TaskQueueApi {
     }
     this.commit();
     this.pump();
+  }
+
+  async edit(id: string, input: TaskEdit): Promise<void> {
+    const task = this.get(id);
+    if (!task) throw new Error('Tarefa não encontrada.');
+    if (task.status !== 'failed' && task.status !== 'cancelled') {
+      throw new Error('Só é possível editar tarefas com falha ou canceladas. Aguarde a execução terminar.');
+    }
+    Object.assign(task, validateTaskEdit(input), { plan: undefined, sessionId: undefined,
+      hasSession: false, isFollowUp: false, followUp: undefined });
+    this.commit();
+  }
+
+  async followUp(id: string, content: string, model?: string): Promise<void> {
+    const t = this.get(id);
+    if (!t) {
+      return;
+    }
+    if (t.status === 'queued' || t.status === 'running') {
+      throw new Error('Aguarde a execução atual terminar.');
+    }
+    if (!t.sessionId) {
+      throw new Error('Esta execução não deixou sessão para continuar. Use "Rodar de novo".');
+    }
+    content = content.trim();
+    if (!content || content.length > 50_000) throw new Error('A mensagem deve ter de 1 a 50 mil caracteres.');
+    t.messages = [...(t.messages ?? []), { role: 'user', content, at: Date.now(), model: model || undefined }];
+    Object.assign(t, { status: 'queued', followUp: { content, model }, isFollowUp: true, error: undefined, finishedAt: undefined, startedAt: undefined });
+    this.commit();
+    this.pump();
+  }
+
+  updateLocalState(id: string, patch: Pick<Task, 'cwd' | 'worktreePath' | 'repoStates'>): void {
+    const t = this.get(id);
+    if (t) {
+      Object.assign(t, patch);
+      this.commit();
+    }
+  }
+
+  async loadDetail(id: string): Promise<Task | undefined> {
+    return this.get(id);
   }
 
   async remove(id: string): Promise<Task | undefined> {
@@ -213,7 +275,7 @@ export class LocalTaskQueue implements TaskQueueApi {
       (r) =>
         r.status === 'running' &&
         r.repoRoot === task.repoRoot &&
-        ((task.requestedBranch && r.branch === task.requestedBranch) || (!r.useWorktree && !task.useWorktree)),
+        (((task.followUp ? task.branch : task.requestedBranch) && r.branch === (task.followUp ? task.branch : task.requestedBranch)) || (!r.useWorktree && !task.useWorktree)),
     );
   }
 
@@ -244,6 +306,17 @@ export class LocalTaskQueue implements TaskQueueApi {
       task.committed = result.committed;
       task.status = result.cancelled ? 'cancelled' : result.ok ? 'done' : 'failed';
       task.error = result.cancelled ? 'Cancelada' : result.error;
+      task.sessionId = result.sessionId ?? task.sessionId;
+      task.hasSession = !!task.sessionId;
+      const turnModel = task.followUp ? task.followUp.model || task.execModel : task.execModel;
+      const messages = [...(task.messages ?? [])];
+      if (result.plan) {
+        messages.push({ role: 'plan', content: result.plan, at: Date.now(), model: task.planModel });
+      }
+      messages.push({ role: 'agent', content: agentReply(result), at: Date.now(), model: turnModel });
+      task.messages = messages;
+      task.followUp = undefined;
+      task.isFollowUp = false;
       this.commit();
       if (task.status !== 'cancelled') {
         void notifyFinished(task);

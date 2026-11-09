@@ -30,7 +30,7 @@ export function page(opts: {
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>${opts.title}</title>
+<title>${opts.title.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))}</title>
 <link rel="stylesheet" href="${ui}">
 <style>${opts.css ?? ''}</style>
 </head>

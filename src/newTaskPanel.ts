@@ -5,6 +5,8 @@ import { workspaceRepoRoots } from './projects';
 import { findRepos } from './workspace';
 import { TaskQueueApi } from './queueApi';
 import { AgentId } from './types';
+import { isValidModelName, modelConfig, readRunnerSettings } from './executor';
+import { refineInstructions } from './refine';
 import { mediaRoot, page } from './webviewHtml';
 
 const LIMITS = { maxFiles: 10, maxFileBytes: 10 * 1024 * 1024, maxTotalBytes: 25 * 1024 * 1024 };
@@ -36,6 +38,19 @@ interface SubmitMsg {
   existing: string;
   useWorktree: boolean;
   attachments: { name: string; mimeType: string; data: string }[];
+  planModel: string;
+  execModel: string;
+  planFirst: boolean;
+}
+
+interface RefineMsg {
+  type: 'refine';
+  agent: AgentId;
+  model: string;
+  title: string;
+  prompt: string;
+  repo: string;
+  attachmentNames: string[];
 }
 
 /** Workspaces abertos (um repositório, ou uma pasta pai de vários) com a união das branches. */
@@ -92,6 +107,7 @@ export class NewTaskPanel {
 
   private readonly panel: vscode.WebviewPanel;
   private readonly extUri: vscode.Uri;
+  private refining?: AbortController;
 
   private constructor(
     ctx: vscode.ExtensionContext,
@@ -106,7 +122,14 @@ export class NewTaskPanel {
     });
     this.panel.iconPath = vscode.Uri.joinPath(ctx.extensionUri, 'media', 'icon.svg');
     this.panel.webview.html = this.html();
-    this.panel.onDidDispose(() => (NewTaskPanel.current = undefined), null, ctx.subscriptions);
+    this.panel.onDidDispose(
+      () => {
+        NewTaskPanel.current = undefined;
+        this.refining?.abort();
+      },
+      null,
+      ctx.subscriptions,
+    );
     this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m), null, ctx.subscriptions);
   }
 
@@ -129,7 +152,12 @@ export class NewTaskPanel {
           useWorktree: cfg.get('useWorktree', true),
           prefix: cfg.get('branchPrefix', 'ai/'),
         },
+        models: modelConfig(),
       });
+    } else if (m.type === 'refine') {
+      await this.refine(m as RefineMsg);
+    } else if (m.type === 'cancelRefine') {
+      this.refining?.abort();
     } else if (m.type === 'refresh') {
       this.repos = await workspaceRepos(this.queue);
       this.post({ type: 'repos', repos: this.repos });
@@ -153,6 +181,44 @@ export class NewTaskPanel {
         }
       } catch (e) {
         this.post({ type: 'error', message: (e as Error).message });
+      }
+    }
+  }
+
+  private async refine(m: RefineMsg): Promise<void> {
+    if (!m.prompt.trim()) {
+      this.post({ type: 'refineError', message: 'Escreva algo nas instruções para refinar.' });
+      return;
+    }
+    if (!isValidModelName(m.model ?? '')) {
+      this.post({ type: 'refineError', message: 'Nome de modelo inválido.' });
+      return;
+    }
+    const repo = this.repos.find((r) => r.root === m.repo) ?? this.repos[0];
+    this.refining?.abort();
+    const controller = new AbortController();
+    this.refining = controller;
+    try {
+      const text = await refineInstructions({
+        agent: m.agent === 'codex' ? 'codex' : 'claude',
+        model: m.model,
+        cwd: repo.root,
+        title: m.title,
+        prompt: m.prompt,
+        attachmentNames: m.attachmentNames ?? [],
+        settings: readRunnerSettings(''),
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) {
+        this.post({ type: 'refined', text });
+      }
+    } catch (e) {
+      if (!controller.signal.aborted || (e as Error).message !== 'Cancelado.') {
+        this.post({ type: 'refineError', message: (e as Error).message });
+      }
+    } finally {
+      if (this.refining === controller) {
+        this.refining = undefined;
       }
     }
   }
@@ -187,6 +253,12 @@ export class NewTaskPanel {
       }
     }
 
+    const planModel = (m.planModel ?? '').trim();
+    const execModel = (m.execModel ?? '').trim();
+    if (!isValidModelName(planModel) || !isValidModelName(execModel)) {
+      throw new Error('Nome de modelo inválido: use o alias ou id que a CLI aceita (ex.: opus, sonnet, haiku).');
+    }
+
     const attachments = (m.attachments ?? []).map((a) => ({
       name: a.name,
       mimeType: a.mimeType || 'application/octet-stream',
@@ -215,6 +287,9 @@ export class NewTaskPanel {
       baseBranch: m.branchMode === 'new' ? m.base : '',
       useWorktree: !!m.useWorktree,
       attachments,
+      planModel,
+      execModel,
+      planFirst: !!m.planFirst,
     };
   }
 
@@ -239,6 +314,10 @@ const FORM_CSS = /* css */ `
   .card { gap: 20px; }
   .section-title { font-size: 14px; font-weight: 500; margin: 0; }
   .label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .label-actions { display: inline-flex; align-items: center; gap: 8px; }
+  .link-btn { background: none; border: 0; padding: 0; font: inherit; font-size: 12px; color: var(--muted-foreground); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+  .link-btn:hover { color: var(--foreground); }
+  #refineBtn[aria-busy=true] .icon { animation: spin 1s linear infinite; }
   .label-row .counter { font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
   .optional { font-weight: 400; color: var(--muted-foreground); font-size: 13px; }
   .branch-panel { display: grid; gap: 12px; }
@@ -295,7 +374,13 @@ const FORM_BODY = /* html */ `
     <div class="field">
       <div class="label-row">
         <label class="label" for="prompt">Instruções</label>
-        <span class="counter" id="counter"></span>
+        <span class="label-actions">
+          <span class="counter" id="counter"></span>
+          <button type="button" class="link-btn" id="undoRefine" hidden>Desfazer</button>
+          <button type="button" class="btn outline sm" id="refineBtn" title="Reescreve as instruções com o modelo de planejamento, lendo o código do repositório">
+            <span data-icon="sparkles" data-cls="xs"></span><span id="refineLabel">Refinar com IA</span>
+          </button>
+        </span>
       </div>
       <textarea class="textarea" id="prompt" placeholder="Descreva o que precisa ser feito: arquivos envolvidos, critérios de pronto, como testar..."></textarea>
       <p class="field-description">Seja específico. O agente roda sem ninguém acompanhando e não pode fazer perguntas.</p>
@@ -327,6 +412,26 @@ const FORM_BODY = /* html */ `
         </button>
       </div>
     </div>
+
+    <div class="field-row">
+      <div class="field">
+        <label class="label" for="planModel">Modelo de planejamento</label>
+        <input class="input mono" id="planModel" list="modelList" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="field">
+        <label class="label" for="execModel">Modelo de execução</label>
+        <input class="input mono" id="execModel" list="modelList" autocomplete="off" spellcheck="false">
+      </div>
+      <datalist id="modelList"></datalist>
+    </div>
+
+    <label class="check-field">
+      <span class="checkbox"><input type="checkbox" id="planFirst"><span data-icon="check"></span></span>
+      <span>
+        <div class="label">Planejar antes de executar</div>
+        <p class="field-description">O modelo de planejamento lê o código e escreve um plano, sem alterar arquivos. Depois o de execução implementa seguindo o plano. Use um modelo forte para planejar e um mais barato para executar.</p>
+      </span>
+    </label>
 
     <div class="field">
       <span class="label">Branch</span>
@@ -382,8 +487,43 @@ const FORM_SCRIPT = /* js */ `
   document.querySelectorAll('[data-icon]').forEach((el) => { el.outerHTML = icon(el.dataset.icon, el.dataset.cls || ''); });
   $('headIcon').innerHTML = icon('bot');
 
+  let models = null, prevPrompt = null, refining = false;
+  const modelDrafts = {};
+  ['planModel', 'execModel'].forEach((id) => $(id).addEventListener('input', () => {
+    modelDrafts[agent] = { plan: $('planModel').value, exec: $('execModel').value };
+  }));
+  function applyModels() {
+    if (!models) return;
+    const m = models[agent];
+    $('modelList').innerHTML = m.suggestions.map((x) => '<option value="' + esc(x) + '">').join('');
+    const draft = modelDrafts[agent] || m;
+    $('planModel').value = draft.plan || '';
+    $('execModel').value = draft.exec || '';
+    $('planModel').placeholder = 'padrão da CLI';
+    $('execModel').placeholder = 'padrão da CLI';
+  }
+  function setRefining(on) {
+    refining = on;
+    $('refineBtn').setAttribute('aria-busy', String(on));
+    $('refineLabel').textContent = on ? 'Refinando… (clique p/ cancelar)' : 'Refinar com IA';
+    $('prompt').readOnly = on;
+    setBusy(on);
+  }
+  $('refineBtn').addEventListener('click', () => {
+    if (refining) { vscode.postMessage({ type: 'cancelRefine' }); setRefining(false); return; }
+    showError('');
+    setRefining(true);
+    vscode.postMessage({ type: 'refine', agent, model: $('planModel').value.trim(), title: $('title').value, prompt: $('prompt').value,
+      repo: $('repo').value || (repos[0] && repos[0].root), attachmentNames: files.map((f) => f.name) });
+  });
+  $('undoRefine').addEventListener('click', () => {
+    if (prevPrompt === null) return;
+    $('prompt').value = prevPrompt; prevPrompt = null; $('undoRefine').hidden = true; updateCounter();
+  });
+
   function setAgent(v) {
     agent = v;
+    applyModels();
     document.querySelectorAll('[data-agent]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.agent === v)));
   }
   function setMode(v) {
@@ -511,6 +651,7 @@ const FORM_SCRIPT = /* js */ `
     $('err').innerHTML = msg ? icon('alert', 'sm') + '<span>' + esc(msg) + '</span>' : '';
   }
   function submit(keepOpen) {
+    if (refining) return;
     let bad = null;
     for (const id of ['title', 'prompt']) {
       const empty = !$(id).value.trim();
@@ -525,6 +666,9 @@ const FORM_SCRIPT = /* js */ `
       repo: $('repo').value || (repos[0] && repos[0].root),
       branchMode: mode, newBranch: $('newBranch').value, base: $('base').value, existing: $('existing').value,
       useWorktree: $('useWorktree').checked,
+      planModel: $('planModel').value.trim(),
+      execModel: $('execModel').value.trim(),
+      planFirst: $('planFirst').checked,
       attachments: files.map((f) => ({ name: f.name, mimeType: f.mimeType, data: f.data })),
     });
   }
@@ -543,7 +687,8 @@ const FORM_SCRIPT = /* js */ `
 
   window.addEventListener('message', ({ data }) => {
     if (data.type === 'init') {
-      repos = data.repos; defaults = data.defaults; queueMode = data.mode; limits = data.limits;
+      repos = data.repos; defaults = data.defaults; queueMode = data.mode; limits = data.limits; models = data.models;
+      $('planFirst').checked = !!(models && models.planFirst);
       $('repo').innerHTML = '';
       repos.forEach((r) => $('repo').appendChild(opt(r.root, r.name + ' — ' + r.root)));
       $('repoBox').hidden = repos.length < 2;
@@ -554,6 +699,14 @@ const FORM_SCRIPT = /* js */ `
       updatePreview();
     } else if (data.type === 'repos') {
       repos = data.repos; fillBranches();
+    } else if (data.type === 'refined') {
+      prevPrompt = $('prompt').value;
+      $('prompt').value = data.text;
+      $('undoRefine').hidden = false;
+      setRefining(false); updateCounter();
+    } else if (data.type === 'refineError') {
+      setRefining(false);
+      showError('Refinar: ' + data.message);
     } else if (data.type === 'busy') {
       setBusy(data.busy);
     } else if (data.type === 'error') {
@@ -562,6 +715,7 @@ const FORM_SCRIPT = /* js */ `
     } else if (data.type === 'reset') {
       setBusy(false);
       files = []; renderFiles();
+      prevPrompt = null; $('undoRefine').hidden = true;
       $('title').value = ''; $('prompt').value = ''; $('newBranch').value = '';
       updatePreview(); updateCounter(); vscode.postMessage({ type: 'refresh' }); $('title').focus();
     }

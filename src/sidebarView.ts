@@ -1,8 +1,10 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { TaskQueueApi } from './queueApi';
 import { AGENT_LABEL } from './types';
 import { mediaRoot, page } from './webviewHtml';
+import { ownedCopies, taskRepos } from './worktree';
 
 const ALLOWED_COMMANDS = new Set([
   'agentTasks.newTask',
@@ -18,6 +20,10 @@ const ALLOWED_COMMANDS = new Set([
   'agentTasks.moveUp',
   'agentTasks.moveDown',
   'agentTasks.openInDevBrain',
+  'agentTasks.openChat',
+  'agentTasks.bringLocal',
+  'agentTasks.removeCopy',
+  'agentTasks.editTask',
   'agentTasks.connect',
   'agentTasks.linkProject',
   'agentTasks.refresh',
@@ -88,6 +94,10 @@ export class QueueViewProvider implements vscode.WebviewViewProvider {
       remote: !!t.remote,
       runner: t.runner ?? '',
       attachments: t.attachments.length,
+      hasSession: !!(t.sessionId || t.hasSession),
+      isFollowUp: !!(t.isFollowUp || t.followUp),
+      planFirst: !!t.planFirst,
+      execModel: t.execModel ?? '',
       touchedRepos: (t.repoStates ?? []).filter((r) => r.rel !== '.' && r.touched).map((r) => r.rel),
       repoCount: (t.repoStates ?? []).filter((r) => r.rel !== '.').length,
       cancelRequested: !!t.cancelRequested,
@@ -99,7 +109,9 @@ export class QueueViewProvider implements vscode.WebviewViewProvider {
       summary: t.summary ? t.summary.slice(0, 400) : '',
       error: t.status !== 'done' && t.error ? t.error.slice(0, 400) : '',
       committed: !!t.committed,
-      hasWorktree: !!(t.worktreePath || t.cwd),
+      hasWorktree: !!(t.cwd && fs.existsSync(t.cwd)),
+      hasCopy: ownedCopies(t, this.queue.worktreeRoot).length > 0,
+      canBring: this.queue.isLocal(t) && !!t.branch && taskRepos(t).length > 0,
     }));
     void this.view.webview.postMessage({ type: 'state', tasks, paused: this.queue.isPaused(), conn });
   }
@@ -115,9 +127,8 @@ export class QueueViewProvider implements vscode.WebviewViewProvider {
   <div class="toolbar">
     <button class="btn block" data-cmd="agentTasks.newTask"><span id="plusIcon"></span>Nova tarefa</button>
     <button class="btn outline icon-btn" id="pauseBtn"></button>
-    <button class="btn ghost icon-btn" id="clearBtn" data-cmd="agentTasks.clearFinished" title="Limpar concluídas e canceladas"></button>
   </div>
-  <div id="stats" class="stats"></div>
+  <div id="filters" class="filters" role="group" aria-label="Filtrar tarefas"></div>
   <div id="conn"></div>
   <div id="paused" class="alert paused" hidden></div>
   <div id="list"></div>
@@ -132,12 +143,15 @@ const CSS = /* css */ `
   .shell { padding: 12px; display: grid; gap: 12px; }
   .toolbar { display: flex; gap: 6px; }
   .toolbar .btn.block { flex: 1; }
-  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-  .stat { border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 8px 10px; background: var(--card); }
-  .stat-value { font-size: 18px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
-  .stat-label { font-size: 11px; color: var(--muted-foreground); margin-top: 2px; }
-  .stat.running .stat-value { color: var(--info); }
-  .stat.failed .stat-value { color: var(--destructive); }
+  .filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .chip { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 30px; padding: 0 6px; min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-lg); background: transparent; color: var(--muted-foreground); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background-color .15s, color .15s, border-color .15s; }
+  .chip:hover { background: var(--muted); color: var(--foreground); }
+  .chip:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in oklch, var(--ring) 40%, transparent); }
+  .chip[aria-pressed=true] { background: var(--secondary); border-color: var(--input); color: var(--foreground); }
+  .chip .n { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .chip.running .n { color: var(--info); }
+  .chip .alert-dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 999px; background: var(--destructive); }
+  .no-match { text-align: center; font-size: 12px; color: var(--muted-foreground); padding: 24px 12px; border: 1px dashed var(--border); border-radius: var(--radius-xl); display: grid; gap: 8px; justify-items: center; }
   .alert.paused { align-items: center; justify-content: space-between; background: color-mix(in oklch, var(--warning) 10%, transparent); border-color: color-mix(in oklch, var(--warning) 35%, transparent); }
   .alert.paused .lead { display: flex; gap: 8px; align-items: center; font-weight: 500; }
   .alert.paused .lead .icon { margin: 0; color: var(--warning); }
@@ -195,14 +209,22 @@ const CSS = /* css */ `
 
 const SCRIPT = /* js */ `
   let state = { tasks: [], paused: false };
-  const collapsed = new Set(vscode.getState()?.collapsed ?? ['done', 'cancelled']);
+  const saved = vscode.getState() || {};
+  const collapsed = new Set(saved.collapsed ?? []);
+  // Filtro: 'queued' (pendentes), 'running' (ativas), 'finished' (concluídas, falhas e canceladas) ou null (tudo).
+  let filter = saved.filter ?? null;
+  const FILTERS = [
+    ['queued', 'Pendentes', ['queued'], 'Tarefas na fila'],
+    ['running', 'Ativas', ['running'], 'Tarefas em execução'],
+    ['finished', 'Concluídas', ['done', 'failed', 'cancelled'], 'Tarefas que já terminaram (inclui falhas e canceladas)'],
+  ];
+  const saveState = () => vscode.setState({ collapsed: [...collapsed], filter });
   const SECTIONS = [
     ['running', 'Executando'], ['queued', 'Na fila'], ['failed', 'Com falha'], ['done', 'Concluídas'], ['cancelled', 'Canceladas'],
   ];
   const STATUS_ICON = { running: icon('loader', 'sm spin s-running'), done: icon('done', 'sm s-done'), failed: icon('failed', 'sm s-failed'), cancelled: icon('ban', 'sm s-cancelled'), queued: icon('clock', 'sm s-queued') };
 
   $('plusIcon').outerHTML = icon('plus');
-  $('clearBtn').innerHTML = icon('clear');
 
   const cmd = (command, id) => vscode.postMessage({ type: 'cmd', command, id });
 
@@ -249,13 +271,17 @@ const SCRIPT = /* js */ `
       a.push('<span class="spacer"></span>');
       if (!t.cancelRequested) a.push(action('stop', 'agentTasks.cancel', 'Interromper', 'danger'));
     } else {
+      a.push(action('chat', 'agentTasks.openChat', t.hasSession ? 'Abrir a conversa (continuar)' : 'Abrir a conversa'));
       if (t.local) {
         a.push(action('diff', 'agentTasks.showDiff', 'Ver alterações'));
         a.push(action('log', 'agentTasks.openLog', 'Ver log'));
-        if (t.hasWorktree) a.push(action('folder', 'agentTasks.openWorktree', 'Abrir worktree'));
+        if (t.hasWorktree) a.push(action('folder', 'agentTasks.openWorktree', 'Abrir a pasta em nova janela'));
+        if (t.canBring) a.push(action('download', 'agentTasks.bringLocal', 'Trazer a branch para o meu checkout (testar)'));
+        if (t.hasCopy) a.push(action('folderX', 'agentTasks.removeCopy', 'Apagar a cópia e manter só a branch (libera espaço)'));
       }
       if (t.remote) a.push(action('external', 'agentTasks.openInDevBrain', 'Abrir no DevBrain'));
       a.push('<span class="spacer"></span>');
+      if (t.status === 'failed' || t.status === 'cancelled') a.push(action('edit', 'agentTasks.editTask', 'Editar tarefa'));
       a.push(action('retry', 'agentTasks.retry', 'Rodar de novo'));
       a.push(action('trash', 'agentTasks.delete', 'Excluir', 'danger'));
     }
@@ -267,7 +293,7 @@ const SCRIPT = /* js */ `
     const snippet = t.error
       ? '<div class="snippet err">' + esc(t.error) + '</div>'
       : t.summary ? '<div class="snippet">' + esc(t.summary) + '</div>' : '';
-    const tip = t.local ? 'Clique para ver o log' : 'Clique para abrir no DevBrain';
+    const tip = 'Clique para abrir a conversa';
     return '<div class="task ' + t.status + '" tabindex="0" data-id="' + t.id + '" data-local="' + (t.local ? '1' : '0') + '" title="' + tip + '">' +
       '<div class="task-top">' + lead + '<div class="task-title">' + esc(t.title) + '</div>' +
       '<span class="time" data-time="' + t.id + '">' + timeText(t) + '</span></div>' +
@@ -278,6 +304,8 @@ const SCRIPT = /* js */ `
         (t.touchedRepos && t.touchedRepos.length ? '<span class="badge outline" title="Repositórios alterados">' + icon('layers', 'xs') + '<span>' + esc(t.touchedRepos.join(', ')) + '</span></span>'
           : t.repoCount > 1 && t.status !== 'queued' ? '<span class="badge outline">' + icon('layers', 'xs') + '<span>' + t.repoCount + ' repos</span></span>' : '') +
         (t.attachments ? '<span class="badge outline">' + icon('paperclip', 'xs') + '<span>' + t.attachments + '</span></span>' : '') +
+        (t.isFollowUp && t.status === 'queued' ? '<span class="badge secondary"><span>continuação</span></span>' : '') +
+        (t.planFirst && t.status === 'queued' && !t.isFollowUp ? '<span class="badge outline"><span>planejar antes</span></span>' : '') +
         (t.cancelRequested && t.status === 'running' ? '<span class="badge destructive"><span>cancelando…</span></span>' : '') +
         (t.status === 'running' && !t.local && t.runner ? '<span class="runner">em ' + esc(t.runner) + '</span>' : '') +
         (t.status === 'done' && t.committed ? '<span class="badge success">' + icon('check', 'xs') + '<span>commitado</span></span>' : '') +
@@ -314,21 +342,19 @@ const SCRIPT = /* js */ `
   function render() {
     const { tasks, paused } = state;
     renderConn(state.conn);
-    const count = (s) => tasks.filter((t) => t.status === s).length;
-    const running = count('running'), queued = count('queued'), failed = count('failed'), done = count('done');
+    const inGroup = (statuses) => tasks.filter((t) => statuses.includes(t.status));
 
     $('pauseBtn').innerHTML = paused ? icon('play') : icon('pause');
     $('pauseBtn').title = paused ? 'Retomar fila' : 'Pausar fila';
     $('pauseBtn').dataset.cmd = paused ? 'agentTasks.resume' : 'agentTasks.pause';
-    $('clearBtn').disabled = !tasks.some((t) => t.status === 'done' || t.status === 'cancelled');
 
-    $('stats').hidden = tasks.length === 0;
-    $('stats').innerHTML =
-      '<div class="stat running"><div class="stat-value">' + running + '</div><div class="stat-label">executando</div></div>' +
-      '<div class="stat"><div class="stat-value">' + queued + '</div><div class="stat-label">na fila</div></div>' +
-      (failed
-        ? '<div class="stat failed"><div class="stat-value">' + failed + '</div><div class="stat-label">com falha</div></div>'
-        : '<div class="stat"><div class="stat-value">' + done + '</div><div class="stat-label">concluídas</div></div>');
+    $('filters').hidden = tasks.length === 0;
+    $('filters').innerHTML = FILTERS.map(([key, label, statuses, tip]) => {
+      const failed = key === 'finished' ? tasks.filter((t) => t.status === 'failed').length : 0;
+      return '<button class="chip ' + (key === 'running' ? 'running' : '') + '" data-filter="' + key + '" aria-pressed="' + (filter === key) + '" title="' + tip + '">' +
+        label + '<span class="n">' + inGroup(statuses).length + '</span>' +
+        (failed ? '<span class="alert-dot" title="' + failed + ' com falha"></span>' : '') + '</button>';
+    }).join('');
 
     $('paused').hidden = !paused;
     $('paused').innerHTML = '<span class="lead">' + icon('pause', 'sm') + 'Fila pausada</span>' +
@@ -341,6 +367,20 @@ const SCRIPT = /* js */ `
           ? 'Cadastre aqui ou no painel do DevBrain. Esta janela pega a próxima da fila, executa numa branch própria e avisa quando terminar.'
           : 'Cadastre uma tarefa e o Claude Code ou o Codex executa numa branch própria. Você recebe uma notificação quando terminar.') + '</div>' +
         '<button class="btn sm" data-cmd="agentTasks.newTask">' + icon('plus', 'sm') + 'Nova tarefa</button></div>';
+      return;
+    }
+
+    const active = FILTERS.find(([key]) => key === filter);
+    if (active) {
+      const list = inGroup(active[2]);
+      if (!list.length) {
+        $('list').innerHTML = '<div class="no-match">Nenhuma tarefa em "' + active[1].toLowerCase() + '".<button class="btn outline sm" data-filter="' + filter + '">Ver todas</button></div>';
+        return;
+      }
+      // Fila na ordem de execução; terminadas da mais recente para a mais antiga.
+      const sorted = filter === 'finished' ? [...list].sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
+        : filter === 'running' ? [...list].sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0)) : list;
+      $('list').innerHTML = '<div class="items">' + sorted.map(card).join('') + '</div>';
       return;
     }
 
@@ -363,20 +403,28 @@ const SCRIPT = /* js */ `
       cmd(btn.dataset.cmd, task ? task.dataset.id : undefined);
       return;
     }
+    const chip = e.target.closest('[data-filter]');
+    if (chip) {
+      // Clicar no filtro ativo desmarca (volta a mostrar tudo).
+      filter = filter === chip.dataset.filter ? null : chip.dataset.filter;
+      saveState();
+      render();
+      return;
+    }
     const toggle = e.target.closest('[data-toggle]');
     if (toggle) {
       const s = toggle.dataset.toggle;
       collapsed.has(s) ? collapsed.delete(s) : collapsed.add(s);
-      vscode.setState({ collapsed: [...collapsed] });
+      saveState();
       toggle.parentElement.classList.toggle('collapsed');
       return;
     }
     const task = e.target.closest('.task');
-    if (task) cmd(task.dataset.local === '1' ? 'agentTasks.openLog' : 'agentTasks.openInDevBrain', task.dataset.id);
+    if (task) cmd('agentTasks.openChat', task.dataset.id);
   });
   document.addEventListener('keydown', (e) => {
     const task = e.target.closest && e.target.closest('.task');
-    if (task && e.target === task && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); cmd(task.dataset.local === '1' ? 'agentTasks.openLog' : 'agentTasks.openInDevBrain', task.dataset.id); }
+    if (task && e.target === task && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); cmd('agentTasks.openChat', task.dataset.id); }
   });
 
   setInterval(() => {

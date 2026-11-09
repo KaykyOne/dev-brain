@@ -41,6 +41,13 @@ export interface RepoState {
   dropped?: boolean;
 }
 
+export interface TaskMessage {
+  role: 'user' | 'agent' | 'plan';
+  content: string;
+  at: number;
+  model?: string;
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -85,6 +92,23 @@ export interface Task {
   committed?: boolean;
   attachments: TaskAttachment[];
 
+  /** Modelos (alias/id da CLI). Vazio = padrão da CLI. */
+  planModel?: string;
+  execModel?: string;
+  /** Antes de executar, o modelo de planejamento gera um plano (sem alterar arquivos). */
+  planFirst?: boolean;
+  plan?: string;
+  /** Sessão do agente (para continuar a conversa nesta máquina). */
+  sessionId?: string;
+  /** Conversa: plano, respostas do agente e continuações (o pedido inicial é o `prompt`). */
+  messages?: TaskMessage[];
+  /** Há sessão para continuar (no DevBrain o id fica só no detalhe). */
+  hasSession?: boolean;
+  /** Na fila como continuação de conversa. */
+  isFollowUp?: boolean;
+  /** Continuação pendente: a próxima execução retoma a sessão com esta mensagem. */
+  followUp?: { content: string; model?: string };
+
   /** Tarefa do DevBrain. */
   remote?: boolean;
   /** Máquina que executa/executou (tarefas remotas). */
@@ -105,6 +129,9 @@ export interface NewTaskInput {
   baseBranch: string;
   useWorktree: boolean;
   attachments: { name: string; mimeType: string; data: Buffer }[];
+  planModel: string;
+  execModel: string;
+  planFirst: boolean;
 }
 
 export interface RunnerSettings {
@@ -117,3 +144,6 @@ export interface RunnerSettings {
   promptPreamble: string;
   branchPrefix: string;
 }
+
+/** Campos editáveis de uma tarefa parada; branch, anexos e logs são preservados. */
+export type TaskEdit = Pick<NewTaskInput, 'title' | 'prompt' | 'agent' | 'planModel' | 'execModel' | 'planFirst'>;

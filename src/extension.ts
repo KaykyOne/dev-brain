@@ -3,6 +3,8 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { DevBrainClient, detectFromClaudeConfig, normalizeBaseUrl } from './devbrain';
 import { git, tryGit, worktrees } from './git';
+import { EditTaskPanel } from './editTaskPanel';
+import { ChatPanel } from './chatPanel';
 import { NewTaskPanel } from './newTaskPanel';
 import { detectSlug, saveProjectLink, workspaceRepoRoots } from './projects';
 import { LocalTaskQueue } from './queue';
@@ -10,6 +12,7 @@ import { TaskQueueApi } from './queueApi';
 import { RemoteTaskQueue } from './remoteQueue';
 import { QueueViewProvider } from './sidebarView';
 import { RepoState, Task } from './types';
+import { bringLocal, copiesSize, DirtyCopyError, formatSize, ownedCopies, removeCopies, taskRepos } from './worktree';
 
 const TOKEN_SECRET = 'agentTasks.devbrain.token';
 
@@ -41,7 +44,11 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     status.tooltip = queue.isPaused() ? 'Agent Tasks — fila pausada nesta máquina' : 'Agent Tasks';
     status.show();
   };
-  let queueSub = queue.onDidChange(refreshStatus);
+  const onQueueChange = () => {
+    refreshStatus();
+    ChatPanel.refreshAll();
+  };
+  let queueSub = queue.onDidChange(onQueueChange);
   refreshStatus();
 
   /** Troca a fila (conectar/desconectar). Não troca com tarefa rodando nesta janela. */
@@ -55,7 +62,8 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     queueSub.dispose();
     queue.dispose();
     queue = await createQueue(ctx);
-    queueSub = queue.onDidChange(refreshStatus);
+    queueSub = queue.onDidChange(onQueueChange);
+    ChatPanel.refreshAll();
     view.setQueue(queue);
     refreshStatus();
     queue.pump();
@@ -80,13 +88,37 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     );
 
   reg('agentTasks.newTask', () => NewTaskPanel.show(ctx, queue));
+  reg('agentTasks.openChat', (a) => {
+    const t = resolve(a);
+    if (t) {
+      ChatPanel.show(ctx, () => queue, t.id);
+    }
+  });
+  reg('agentTasks.editTask', (a) => {
+    const t = resolve(a);
+    if (t) return EditTaskPanel.show(ctx, () => queue, t.id);
+  });
   reg('agentTasks.pause', () => queue.setPaused(true));
   reg('agentTasks.resume', () => queue.setPaused(false));
   reg('agentTasks.refresh', async () => {
     await queue.refresh();
     queue.pump();
   });
-  reg('agentTasks.clearFinished', () => queue.clearFinished());
+  reg('agentTasks.clearFinished', async () => {
+    const finished = queue.all().filter((t) => t.status === 'done' || t.status === 'cancelled').length;
+    if (!finished) {
+      void vscode.window.showInformationMessage('Não há tarefas concluídas ou canceladas para apagar.');
+      return;
+    }
+    const pick = await vscode.window.showWarningMessage(
+      `Apagar ${finished} tarefa(s) concluída(s) ou cancelada(s)?`,
+      { modal: true, detail: 'As conversas delas somem junto (as branches continuam nos repositórios). Para só esconder, use os filtros da lista.' },
+      'Apagar',
+    );
+    if (pick === 'Apagar') {
+      await queue.clearFinished();
+    }
+  });
   reg('agentTasks.moveUp', (a) => resolve(a) && queue.move(resolve(a)!.id, -1));
   reg('agentTasks.moveDown', (a) => resolve(a) && queue.move(resolve(a)!.id, 1));
 
@@ -182,7 +214,7 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
       }
       const dir = fs.existsSync(st.dir) ? st.dir : st.root;
       const committed = (await tryGit(dir, ['diff', `${st.startCommit}..${t.branch}`])) ?? '';
-      const pending = st.worktree || t.status === 'running' ? (await tryGit(dir, ['diff', 'HEAD'])) ?? '' : '';
+      const pending = fs.existsSync(st.dir) && (st.worktree || t.status === 'running') ? (await tryGit(dir, ['diff', 'HEAD'])) ?? '' : '';
       if (!committed && !pending && multi) {
         continue;
       }
@@ -202,6 +234,116 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     }
     const doc = await vscode.workspace.openTextDocument({ content: diff, language: 'diff' });
     await vscode.window.showTextDocument(doc, { preview: true });
+  });
+
+  /** Roda uma operação que pode esbarrar em alterações não commitadas na cópia: pergunta antes de descartá-las. */
+  async function withDirtyCheck<T>(title: string, run: (force: boolean) => Promise<T>): Promise<T | undefined> {
+    const exec = (force: boolean) =>
+      vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, () => run(force));
+    try {
+      return await exec(false);
+    } catch (e) {
+      if (!(e instanceof DirtyCopyError)) {
+        throw e;
+      }
+      const pick = await vscode.window.showWarningMessage(
+        'A cópia da tarefa tem alterações não commitadas.',
+        { modal: true, detail: `Em: ${e.labels.join(', ')}.\nSe continuar, elas são descartadas (só o que já foi commitado fica na branch).` },
+        'Descartar e continuar',
+      );
+      return pick === 'Descartar e continuar' ? exec(true) : undefined;
+    }
+  }
+
+  reg('agentTasks.removeCopy', async (a) => {
+    const t = resolve(a);
+    if (!t) {
+      return;
+    }
+    if (!queue.isLocal(t)) {
+      void vscode.window.showInformationMessage('Esta tarefa rodou em outra máquina: a cópia fica lá.');
+      return;
+    }
+    const copies = ownedCopies(t, queue.worktreeRoot);
+    if (!copies.length) {
+      void vscode.window.showInformationMessage(
+        `Não há cópia desta tarefa no disco. Só a branch${t.branch ? ` ${t.branch}` : ''} existe no repositório.`,
+      );
+      return;
+    }
+    const size = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: 'Calculando o tamanho da cópia…' },
+      () => copiesSize(copies),
+    );
+    const pick = await vscode.window.showWarningMessage(
+      `Apagar a cópia da tarefa "${t.title}"?`,
+      {
+        modal: true,
+        detail:
+          `${copies.map((c) => c.dir).join('\n')}\n\n` +
+          (size !== undefined ? `Libera cerca de ${formatSize(size)}. ` : '') +
+          `A branch ${t.branch ?? ''} e os commits continuam no repositório. ` +
+          'Se você continuar a conversa, a cópia é recriada.',
+      },
+      'Apagar a cópia',
+    );
+    if (pick !== 'Apagar a cópia') {
+      return;
+    }
+    const result = await withDirtyCheck('Apagando a cópia…', (force) => removeCopies(t, queue.worktreeRoot, { force }));
+    if (result) {
+      queue.updateLocalState(t.id, { cwd: t.cwd, worktreePath: t.worktreePath, repoStates: t.repoStates });
+      void vscode.window.showInformationMessage(
+        `Cópia apagada${result.freedBytes !== undefined ? ` (liberou ≈ ${formatSize(result.freedBytes)})` : ''}. A branch ${t.branch ?? ''} continua no repositório.`,
+      );
+    }
+  });
+
+  reg('agentTasks.bringLocal', async (a) => {
+    const t = resolve(a);
+    if (!t) {
+      return;
+    }
+    if (!queue.isLocal(t)) {
+      void vscode.window.showInformationMessage('Esta tarefa rodou em outra máquina: traga a branch de lá (git fetch).');
+      return;
+    }
+    const repos = taskRepos(t);
+    if (!t.branch || !repos.length) {
+      void vscode.window.showInformationMessage('A tarefa ainda não tem branch nesta máquina.');
+      return;
+    }
+    const copies = ownedCopies(t, queue.worktreeRoot);
+    const size = copies.length ? await copiesSize(copies) : undefined;
+    const where = repos.length > 1 || repos[0].rel !== '.' ? 'no checkout de cada repositório' : 'no seu checkout';
+    const pick = await vscode.window.showWarningMessage(
+      `Trazer a branch ${t.branch} para o seu checkout?`,
+      {
+        modal: true,
+        detail:
+          `A branch será aberta ${where}, para você testar.\n` +
+          (copies.length
+            ? `Uma branch não pode estar aberta em dois lugares, então a cópia da tarefa é apagada antes` +
+              `${size !== undefined ? ` (libera ≈ ${formatSize(size)})` : ''}. Os commits ficam na branch.\n`
+            : '') +
+          'O seu checkout precisa estar sem alterações pendentes.',
+      },
+      'Trazer para o local',
+    );
+    if (pick !== 'Trazer para o local') {
+      return;
+    }
+    const result = await withDirtyCheck('Trazendo a branch…', (force) => bringLocal(t, queue.worktreeRoot, { force }));
+    if (!result) {
+      return;
+    }
+    queue.updateLocalState(t.id, result.patch);
+    const opened = [...result.checkedOut, ...result.alreadyThere];
+    void vscode.window.showInformationMessage(
+      `Branch ${t.branch} aberta ${result.checkedOut.length ? 'em' : '(já estava) em'} ${opened.join(', ')}.` +
+        (result.freedBytes !== undefined && result.removed.length ? ` Cópia apagada (liberou ≈ ${formatSize(result.freedBytes)}).` : '') +
+        ' Continuar a conversa agora roda aí.',
+    );
   });
 
   reg('agentTasks.openWorktree', async (a) => {

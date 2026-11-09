@@ -13,8 +13,10 @@ import {
   tryGit,
   worktrees,
 } from './git';
+import { formatAgentError } from './agentError';
 import { AGENT_LABEL, RepoState, RunnerSettings, Task } from './types';
 import { findRepos, repoLabel } from './workspace';
+import { isInside } from './worktree';
 
 export interface RunResult {
   ok: boolean;
@@ -23,11 +25,34 @@ export interface RunResult {
   error?: string;
   exitCode?: number | null;
   committed: boolean;
+  sessionId?: string;
+  /** Plano gerado nesta execução (fase de planejamento). */
+  plan?: string;
+}
+
+interface AgentCall {
+  mode: 'plan' | 'exec';
+  model?: string;
+  /** Retoma esta sessão (continuação da conversa). */
+  resume?: string;
+}
+
+interface AgentOutcome {
+  ok: boolean;
+  exitCode?: number | null;
+  summary?: string;
+  error?: string;
+  sessionId?: string;
+  /** Claude em modo plano: conteúdo do plano gravado em ~/.claude/plans. */
+  planFile?: string;
 }
 
 /** Campos da tarefa que o runner atualiza durante a execução. */
 export type TaskPatch = Partial<
-  Pick<Task, 'branch' | 'createBranch' | 'baseRef' | 'autoNamedBranch' | 'cwd' | 'worktreePath' | 'startCommit' | 'repoStates'>
+  Pick<
+    Task,
+    'branch' | 'createBranch' | 'baseRef' | 'autoNamedBranch' | 'cwd' | 'worktreePath' | 'startCommit' | 'repoStates' | 'plan' | 'sessionId'
+  >
 >;
 
 export function slugify(text: string, max = 40): string {
@@ -66,7 +91,7 @@ function isExecutableOnPath(command: string): boolean {
  * (nvm/fnm/asdf). Se o executável não estiver no PATH, roda via shell de login
  * interativo para carregar o mesmo ambiente do terminal.
  */
-function resolveSpawn(command: string, args: string[]): { file: string; args: string[]; shell: boolean } {
+export function resolveSpawn(command: string, args: string[]): { file: string; args: string[]; shell: boolean } {
   if (process.platform === 'win32') {
     return { file: command, args, shell: true };
   }
@@ -150,30 +175,44 @@ export class TaskRun {
         `[agent-tasks] ${new Date().toLocaleString()} — ${AGENT_LABEL[t.agent]}\n` +
           `[agent-tasks] Tarefa: ${t.title}\n`,
       );
-      const rels = await findRepos(t.repoRoot);
-      if (!rels.length) {
-        throw new Error(`Nenhum repositório git encontrado em ${t.repoRoot}.`);
+      const continuing = !!(t.sessionId && t.followUp);
+      let cwd: string;
+      if (continuing) {
+        const restored = await this.restoreWorkspace();
+        cwd = restored.cwd;
+        this.publishUnits({ cwd, worktreePath: restored.worktreePath });
+        this.log(`[agent-tasks] Continuando a conversa (sessão ${t.sessionId}).\n`);
+      } else {
+        const rels = await findRepos(t.repoRoot);
+        if (!rels.length) {
+          throw new Error(`Nenhum repositório git encontrado em ${t.repoRoot}.`);
+        }
+        this.units = rels.map((rel) => ({
+          rel,
+          root: path.resolve(t.repoRoot, rel),
+          dir: path.resolve(t.repoRoot, rel),
+          worktree: false,
+          created: false,
+          hasBranch: false,
+        }));
+        if (this.multi) {
+          this.log(`[agent-tasks] Workspace com ${this.units.length} repositórios: ${rels.join(', ')}\n`);
+        }
+        await this.resolveBranch();
+        const prepared = await this.prepareWorkspace();
+        cwd = prepared.cwd;
+        for (const u of this.units) {
+          u.startCommit = (await headCommit(u.dir)) ?? u.startCommit;
+        }
+        const single = !this.multi ? this.units[0] : undefined;
+        this.publishUnits({ cwd, worktreePath: prepared.worktreePath, startCommit: single?.startCommit });
       }
-      this.units = rels.map((rel) => ({
-        rel,
-        root: path.resolve(t.repoRoot, rel),
-        dir: path.resolve(t.repoRoot, rel),
-        worktree: false,
-        created: false,
-        hasBranch: false,
-      }));
-      if (this.multi) {
-        this.log(`[agent-tasks] Workspace com ${this.units.length} repositórios: ${rels.join(', ')}\n`);
-      }
-
-      await this.resolveBranch();
-      const { cwd, worktreePath } = await this.prepareWorkspace();
+      // Início deste turno (o startCommit guardado é o do começo da tarefa, para o diff acumulado).
+      const turnStart = new Map<Unit, string | undefined>();
       for (const u of this.units) {
-        u.startCommit = (await headCommit(u.dir)) ?? u.startCommit;
+        turnStart.set(u, await headCommit(u.dir));
         u.wasClean = await isClean(u.dir);
       }
-      const single = !this.multi ? this.units[0] : undefined;
-      this.publishUnits({ cwd, worktreePath, startCommit: single?.startCommit });
       this.log(`[agent-tasks] Diretório: ${cwd}\n[agent-tasks] Branch: ${t.branch}\n`);
 
       if (this.settings.setupCommand.trim()) {
@@ -185,14 +224,41 @@ export class TaskRun {
         return { ok: false, cancelled: true, committed: false };
       }
 
-      const prompt = this.buildPrompt(cwd);
-      const agentResult = await this.runAgent(cwd, prompt);
+      // Fase de planejamento: o modelo de planejamento lê o código e escreve o plano, sem alterar nada.
+      let plan = t.plan;
+      let newPlan: string | undefined;
+      if (!continuing && t.planFirst && !plan) {
+        this.log(`\n[agent-tasks] ===== Planejamento${t.planModel ? ` (${t.planModel})` : ''} =====\n`);
+        const planned = await this.runAgent(cwd, this.buildPlanPrompt(cwd), { mode: 'plan', model: t.planModel });
+        if (!planned.ok || this.cancelled) {
+          return { ok: false, cancelled: this.cancelled, error: `Planejamento falhou: ${planned.error ?? 'sem resposta'}`, committed: false };
+        }
+        plan = (planned.planFile || planned.summary || '').trim();
+        if (!plan) {
+          return { ok: false, cancelled: false, error: 'O planejamento não produziu um plano.', committed: false };
+        }
+        newPlan = plan;
+        this.patch({ plan });
+        this.log(`\n[agent-tasks] ===== Execução${t.execModel ? ` (${t.execModel})` : ''} =====\n`);
+      }
+
+      const prompt = continuing ? this.buildFollowUpPrompt(cwd) : this.buildPrompt(cwd, plan);
+      const outcome = await this.runAgent(cwd, prompt, {
+        mode: 'exec',
+        model: continuing ? t.followUp!.model || t.execModel : t.execModel,
+        resume: continuing ? t.sessionId : undefined,
+      });
+      const sessionId = outcome.sessionId ?? t.sessionId;
+      if (outcome.sessionId && outcome.sessionId !== t.sessionId) {
+        this.patch({ sessionId: outcome.sessionId });
+      }
+      const agentResult = { ok: outcome.ok, exitCode: outcome.exitCode, summary: outcome.summary, error: outcome.error };
 
       // Nome de branch sugerido pela IA (linha "BRANCH: ...").
       const suggestion = extractBranchSuggestion(agentResult.summary);
       if (suggestion) {
         agentResult.summary = suggestion.rest;
-        if (t.autoNamedBranch && this.settings.letAgentRenameBranch && !this.cancelled) {
+        if (!continuing && t.autoNamedBranch && this.settings.letAgentRenameBranch && !this.cancelled) {
           await this.renameBranch(suggestion.name);
         }
       }
@@ -209,7 +275,11 @@ export class TaskRun {
         if (!this.cancelled && this.settings.autoCommit && u.wasClean && !(await isClean(u.dir))) {
           try {
             await git(u.dir, ['add', '-A']);
-            await git(u.dir, ['commit', '-m', t.title, '-m', `Tarefa executada por ${AGENT_LABEL[t.agent]} via Agent Tasks.`]);
+            const subject = continuing ? `${t.title} (continuação)` : t.title;
+            const body = continuing
+              ? `Pedido: ${t.followUp!.content.slice(0, 500)}\n\nTarefa executada por ${AGENT_LABEL[t.agent]} via Agent Tasks.`
+              : `Tarefa executada por ${AGENT_LABEL[t.agent]} via Agent Tasks.`;
+            await git(u.dir, ['commit', '-m', subject, '-m', body]);
             this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': a' : 'A'}lterações commitadas automaticamente.\n`);
           } catch (e) {
             this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': n' : 'N'}ão foi possível commitar: ${(e as Error).message}\n`);
@@ -218,8 +288,10 @@ export class TaskRun {
           this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': o' : 'O'} diretório já tinha alterações antes da tarefa; commit automático ignorado.\n`);
         }
         const end = await headCommit(u.dir);
-        u.touched = (!!u.startCommit && !!end && end !== u.startCommit) || !(await isClean(u.dir));
-        committed = committed || (!!u.startCommit && !!end && end !== u.startCommit);
+        const start = turnStart.get(u);
+        const changedNow = (!!start && !!end && end !== start) || !(await isClean(u.dir));
+        u.touched = !!u.touched || changedNow;
+        committed = committed || (!!start && !!end && end !== start);
       }
 
       if (this.multi) {
@@ -229,19 +301,139 @@ export class TaskRun {
       }
       this.publishUnits();
 
-      return { ...agentResult, cancelled: this.cancelled, committed };
+      return { ...agentResult, cancelled: this.cancelled, committed, sessionId, plan: newPlan };
     } catch (e) {
       const msg = (e as Error).message;
       this.log(`\n[agent-tasks] ERRO: ${msg}\n`);
       if (this.units.length) {
         this.publishUnits();
       }
-      return { ok: false, cancelled: this.cancelled, error: msg, committed: false };
+      return { ok: false, cancelled: this.cancelled, error: msg, committed: false, sessionId: t.sessionId, plan: t.plan };
     } finally {
       if (this.killTimer) {
         clearTimeout(this.killTimer);
       }
     }
+  }
+
+  /**
+   * Continuação: volta para onde a tarefa está agora. A cópia (worktree) pode ter sido apagada para liberar espaço —
+   * então é recriada a partir da branch — ou a branch pode ter sido trazida para o checkout local, e aí roda lá.
+   */
+  private async restoreWorkspace(): Promise<{ cwd: string; worktreePath?: string }> {
+    const t = this.task;
+    const states = t.repoStates ?? [];
+    const branch = t.branch;
+    if (!states.length || !branch) {
+      throw new Error('A pasta da execução anterior não existe mais nesta máquina. Use "Rodar de novo".');
+    }
+    this.units = states.map((s) => ({ ...s, hasBranch: !s.dropped, fresh: false }));
+    const wtRoot = this.settings.worktreeRoot;
+    // Pasta da tarefa (pasta pai de vários repositórios): a original, se ainda for da extensão.
+    const taskDir = t.cwd && isInside(t.cwd, wtRoot) ? t.cwd : this.taskDirFor(branch);
+    const copyPath = (u: Unit) =>
+      this.multi ? path.join(taskDir, u.rel) : u.worktree && isInside(u.dir, wtRoot) ? u.dir : this.taskDirFor(branch);
+
+    for (const u of this.units) {
+      await tryGit(u.root, ['worktree', 'prune']);
+      if (u.dropped) {
+        // A branch vazia foi removida no fim do turno anterior: recria, caso a conversa agora precise deste repositório.
+        u.created = true;
+        u.dropped = false;
+        u.touched = false;
+        if (u.worktree) {
+          await this.addWorktree(u, copyPath(u), branch);
+          u.fresh = false;
+        } else {
+          await this.checkoutInPlace(u, branch);
+        }
+        continue;
+      }
+      if (fs.existsSync(u.dir) && (await currentBranch(u.dir)) === branch) {
+        continue;
+      }
+      if (!(await branchExists(u.root, branch))) {
+        throw new Error(`A branch ${branch} não existe mais ${this.multi ? `em ${this.label(u)}` : 'neste repositório'}. Use "Rodar de novo".`);
+      }
+      // A branch já está aberta em outro lugar (ex.: trazida para o checkout local)?
+      const open = (await worktrees(u.root)).find((w) => w.branch === branch);
+      if (open && fs.existsSync(open.path)) {
+        u.dir = open.path;
+        u.worktree = path.resolve(open.path) !== path.resolve(u.root);
+        continue;
+      }
+      // A cópia foi apagada: recria no mesmo lugar, a partir da branch.
+      const dir = copyPath(u);
+      this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': r' : 'R'}ecriando a cópia da tarefa em ${dir}\n`);
+      const wasCreated = u.created;
+      u.created = false;
+      await this.addWorktree(u, dir, branch);
+      u.created = wasCreated;
+    }
+
+    const inMain = this.units.filter((u) => path.resolve(u.dir) === path.resolve(u.root));
+    if (!this.multi) {
+      const u = this.units[0];
+      return { cwd: u.dir, worktreePath: u.worktree ? u.dir : undefined };
+    }
+    if (inMain.length === this.units.length) {
+      return { cwd: t.repoRoot };
+    }
+    if (inMain.length === 0 && this.units.every((u) => path.resolve(u.dir) === path.resolve(path.join(taskDir, u.rel)))) {
+      if (!fs.existsSync(t.repoRoot)) {
+        throw new Error(`A pasta ${t.repoRoot} não existe mais.`);
+      }
+      this.copyTopLevelFiles(t.repoRoot, taskDir);
+      return { cwd: taskDir, worktreePath: taskDir };
+    }
+    throw new Error(
+      'Os repositórios da tarefa estão em lugares diferentes (uns no checkout local, outros na cópia). ' +
+        'Traga todos para o local ou use "Rodar de novo".',
+    );
+  }
+
+  private buildPlanPrompt(cwd: string): string {
+    const t = this.task;
+    const repos = this.multi ? ` (repositórios: ${this.units.map((u) => `${u.rel}/`).join(', ')})` : '';
+    return [
+      this.settings.promptPreamble.trim(),
+      `# Planejamento da tarefa: ${t.title}`,
+      '',
+      t.prompt.trim(),
+      ...this.attachmentLines(),
+      '',
+      '---',
+      `Você está em ${cwd}${repos}, na branch ${t.branch}.`,
+      'NÃO altere nenhum arquivo nem rode comandos que modifiquem o projeto: só leia e investigue o código.',
+      'Produza um plano de implementação para outro agente executar: arquivos a alterar, passos em ordem, decisões tomadas, riscos e como validar (testes/comandos).',
+      'Sua mensagem final deve ser o plano completo, em português, em Markdown.',
+    ]
+      .filter((l, i) => i > 0 || l)
+      .join('\n');
+  }
+
+  private buildFollowUpPrompt(cwd: string): string {
+    const t = this.task;
+    return [
+      t.followUp!.content.trim(),
+      '',
+      '---',
+      `(Continuação da mesma tarefa. Diretório: ${cwd}. Branch: ${t.branch}; continue nela. ` +
+        (this.settings.autoCommit ? 'O que ficar sem commit será commitado automaticamente. ' : '') +
+        'Termine com um resumo curto, em português, do que fez agora.)',
+    ].join('\n');
+  }
+
+  private attachmentLines(): string[] {
+    const files = this.task.attachments.filter((a) => a.path);
+    return files.length
+      ? [
+          '',
+          '## Anexos',
+          'O usuário anexou estes arquivos às instruções. Leia todos antes de começar (imagens: abra e analise):',
+          ...files.map((a) => `- ${a.path} (${a.mimeType.startsWith('image/') ? 'imagem' : a.mimeType})`),
+        ]
+      : [];
   }
 
   private async refExists(root: string, ref: string): Promise<boolean> {
@@ -560,7 +752,7 @@ export class TaskRun {
     });
   }
 
-  private buildPrompt(cwd: string): string {
+  private buildPrompt(cwd: string, plan?: string): string {
     const t = this.task;
     const s = this.settings;
     const lines = this.multi
@@ -587,21 +779,15 @@ export class TaskRun {
       '- Você roda sem nenhum humano acompanhando: não faça perguntas, tome decisões razoáveis e registre-as no resumo.',
       `- Termine com um resumo curto, em português, do que foi feito${this.multi ? ' em cada repositório' : ''} e do que ficou pendente.`,
     );
-    const files = t.attachments.filter((a) => a.path);
-    const attachmentLines = files.length
-      ? [
-          '',
-          '## Anexos',
-          'O usuário anexou estes arquivos às instruções. Leia todos antes de começar (imagens: abra e analise):',
-          ...files.map((a) => `- ${a.path} (${a.mimeType.startsWith('image/') ? 'imagem' : a.mimeType})`),
-        ]
-      : [];
+    const attachmentLines = this.attachmentLines();
+    const planLines = plan ? ['', '## Plano de implementação (siga-o)', '', plan] : [];
     return [
       s.promptPreamble.trim(),
       `# Tarefa: ${t.title}`,
       '',
       t.prompt.trim(),
       ...attachmentLines,
+      ...planLines,
       '',
       '---',
       'Contexto da execução (gerado pela extensão Agent Tasks):',
@@ -623,21 +809,27 @@ export class TaskRun {
     return [...dirs];
   }
 
-  private async runAgent(cwd: string, prompt: string): Promise<Omit<RunResult, 'cancelled' | 'committed'>> {
+  private async runAgent(cwd: string, prompt: string, call: AgentCall): Promise<AgentOutcome> {
     const t = this.task;
     const s = this.settings;
     const gitDirs = await this.gitDirsOutside(cwd);
+    const attachmentDirs = [...new Set(t.attachments.filter((a) => a.path).map((a) => path.dirname(a.path!)))];
+    const model = call.model?.trim();
     let cmd: string;
     let args: string[];
     let lastMessageFile: string | undefined;
 
     if (t.agent === 'claude') {
       cmd = s.claude.command;
-      args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', s.claude.permissionMode];
-      for (const dir of gitDirs) {
-        args.push('--add-dir', dir);
+      const mode = call.mode === 'plan' ? 'plan' : s.claude.permissionMode;
+      args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', mode];
+      if (model) {
+        args.push('--model', model);
       }
-      for (const dir of new Set(t.attachments.filter((a) => a.path).map((a) => path.dirname(a.path!)))) {
+      if (call.resume) {
+        args.push('--resume', call.resume);
+      }
+      for (const dir of [...gitDirs, ...attachmentDirs]) {
         args.push('--add-dir', dir);
       }
       args.push(...s.claude.extraArgs);
@@ -649,23 +841,42 @@ export class TaskRun {
       } catch {
         // não existia
       }
-      args = ['exec', '--color', 'never', '-o', lastMessageFile];
-      if (s.codex.sandbox === 'bypass') {
-        args.push('--dangerously-bypass-approvals-and-sandbox');
+      const sandbox = call.mode === 'plan' ? 'read-only' : s.codex.sandbox;
+      // `codex exec resume` não aceita --sandbox/--add-dir: vão como configuração (-c).
+      const sandboxArgs: string[] = [];
+      if (sandbox === 'bypass') {
+        sandboxArgs.push('--dangerously-bypass-approvals-and-sandbox');
+      } else if (call.resume) {
+        sandboxArgs.push('-c', `sandbox_mode="${sandbox}"`);
+        if (sandbox === 'workspace-write' && gitDirs.length) {
+          sandboxArgs.push('-c', `sandbox_workspace_write.writable_roots=${JSON.stringify(gitDirs)}`);
+        }
       } else {
-        args.push('--sandbox', s.codex.sandbox);
+        sandboxArgs.push('--sandbox', sandbox);
         // Worktrees guardam o .git fora do diretório: libera escrita para commits/rename de branch.
-        if (s.codex.sandbox === 'workspace-write') {
+        if (sandbox === 'workspace-write') {
           for (const dir of gitDirs) {
-            args.push('--add-dir', dir);
+            sandboxArgs.push('--add-dir', dir);
           }
         }
       }
+      args = call.resume ? ['exec', 'resume'] : ['exec', '--color', 'never'];
+      // O workspace já foi validado por findRepos; a pasta pai pode não ter .git.
+      args.push('--skip-git-repo-check', '--json', '-o', lastMessageFile, ...sandboxArgs);
+      if (model) {
+        args.push('-m', model);
+      }
       args.push(...s.codex.extraArgs);
-      // Sem prompt posicional o codex lê do stdin. As imagens vão por último: --image aceita vários valores.
-      const images = t.attachments.filter((a) => a.path && /^image\/(png|jpeg|gif|webp)$/.test(a.mimeType));
-      if (images.length) {
-        args.push('--image', ...images.map((a) => a.path!));
+      if (call.resume) {
+        // Sessão e prompt são posicionais: "-" lê o prompt do stdin.
+        args.push(call.resume, '-');
+      } else {
+        // Cada imagem tem sua flag; "-" deixa explícito que o prompt vem do stdin.
+        const images = t.attachments.filter((a) => a.path && /^image\/(png|jpeg|gif|webp)$/.test(a.mimeType));
+        if (images.length) {
+          for (const image of images) args.push('--image', image.path!);
+          args.push('-');
+        }
       }
     }
 
@@ -674,8 +885,13 @@ export class TaskRun {
 
     return new Promise((resolve) => {
       let summary: string | undefined;
+      let sessionId: string | undefined;
+      let planFile: string | undefined;
       let resultIsError = false;
       let buffer = '';
+      let stderrTail = '';
+      let stdoutTail = '';
+      let agentError: string | undefined;
 
       const child = spawn(spawnSpec.file, spawnSpec.args, {
         cwd,
@@ -694,8 +910,29 @@ export class TaskRun {
         try {
           ev = JSON.parse(line);
         } catch {
+          stdoutTail = (stdoutTail + line + '\n').slice(-8000);
           this.log(line + '\n');
           return;
+        }
+        const id = typeof ev.session_id === 'string' ? ev.session_id : ev.type === 'thread.started' ? ev.thread_id : undefined;
+        if (typeof id === 'string') {
+          sessionId = id;
+          if (call.mode === 'exec') this.patch({ sessionId });
+        }
+        if (t.agent === 'codex') {
+          if (ev.type === 'error' || ev.type === 'turn.failed') {
+            agentError = ev.message || ev.error?.message || 'Agente retornou erro';
+            if (ev.type === 'turn.failed') resultIsError = true;
+            this.log(`Erro: ${agentError}\n`);
+          }
+          if (ev.type === 'item.completed' && ev.item?.type === 'agent_message') {
+            summary = ev.item.text;
+          }
+          this.log((ev.item?.text || ev.item?.command || ev.item?.aggregated_output || ev.message || ev.type) + '\n');
+          return;
+        }
+        if (ev.type === 'system' && ev.subtype === 'init' && ev.model) {
+          this.log(`[agent-tasks] Modelo: ${ev.model}\n`);
         }
         if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
           for (const c of ev.message.content) {
@@ -703,11 +940,25 @@ export class TaskRun {
               this.log(`\n${c.text.trim()}\n`);
             } else if (c.type === 'tool_use') {
               this.log(`  → ${c.name}${describeToolInput(c.input)}\n`);
+              // Modo plano no -p: o Claude grava o plano em ~/.claude/plans/*.md (ou entrega via ExitPlanMode).
+              if (call.mode === 'plan') {
+                if (c.name === 'ExitPlanMode' && typeof c.input?.plan === 'string') {
+                  planFile = c.input.plan;
+                } else if (
+                  (c.name === 'Write' || c.name === 'Edit') &&
+                  typeof c.input?.file_path === 'string' &&
+                  /[\\/]\.claude[\\/]plans[\\/]/.test(c.input.file_path) &&
+                  typeof c.input?.content === 'string'
+                ) {
+                  planFile = c.input.content;
+                }
+              }
             }
           }
         } else if (ev.type === 'result') {
           summary = typeof ev.result === 'string' ? ev.result : undefined;
           resultIsError = !!ev.is_error;
+          if (resultIsError) agentError = summary || ev.errors?.join('\n');
           const cost = typeof ev.total_cost_usd === 'number' ? ` · US$ ${ev.total_cost_usd.toFixed(2)}` : '';
           const dur = typeof ev.duration_ms === 'number' ? ` · ${Math.round(ev.duration_ms / 1000)}s` : '';
           this.log(`\n[agent-tasks] Resultado: ${ev.subtype ?? ''}${dur}${cost}\n`);
@@ -715,16 +966,22 @@ export class TaskRun {
       };
 
       child.stdout?.on('data', (d: Buffer) => {
-        if (t.agent !== 'claude') {
-          this.log(d.toString());
-          return;
-        }
         buffer += d.toString();
         const parts = buffer.split('\n');
         buffer = parts.pop() ?? '';
         parts.forEach(handleClaudeLine);
       });
-      child.stderr?.on('data', (d: Buffer) => this.log(d.toString()));
+      child.stderr?.on('data', (d: Buffer) => {
+        const text = d.toString();
+        // Codex imprime o cabeçalho (com o id da sessão) no stderr.
+        stderrTail = (stderrTail + text).slice(-8000);
+        const id = stderrTail.match(/session id:\s*([0-9a-f-]{36})(?=\s|$)/i)?.[1];
+        if (id) {
+          sessionId = id;
+          if (call.mode === 'exec') this.patch({ sessionId });
+        }
+        this.log(text);
+      });
 
       child.on('error', (err) => {
         resolve({
@@ -750,7 +1007,9 @@ export class TaskRun {
           ok,
           exitCode: code,
           summary,
-          error: ok ? undefined : this.cancelled ? 'Cancelada' : resultIsError ? summary || 'Agente retornou erro' : `Saiu com código ${code}`,
+          sessionId,
+          planFile,
+          error: ok ? undefined : this.cancelled ? 'Cancelada' : formatAgentError(t.agent, code, child.signalCode, agentError || stderrTail || stdoutTail || summary),
         });
       });
 

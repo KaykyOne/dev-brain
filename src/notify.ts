@@ -33,19 +33,23 @@ export async function notifyFinished(task: Task): Promise<void> {
   const branch = task.branch ?? task.requestedBranch ?? 'nova branch';
   systemNotify(head, `${branch}${detail ? ' — ' + detail : ''}`, ok);
 
-  const actions = ['Ver alterações', 'Ver log'];
+  const actions = ['Abrir conversa', 'Ver alterações', 'Ver log'];
   if (task.worktreePath) {
     actions.push('Abrir worktree');
   }
+  // As notificações do VS Code mostram no máximo 3 botões.
+  actions.splice(3);
   const msg = `${head} na branch ${branch}.${detail ? ' ' + detail : ''}`;
   const pick = ok
     ? await vscode.window.showInformationMessage(msg, ...actions)
-    : await vscode.window.showErrorMessage(msg, 'Ver log', 'Rodar de novo');
+    : await vscode.window.showErrorMessage(msg, 'Abrir conversa', 'Editar tarefa', 'Ver log');
 
   const cmd: Record<string, string> = {
+    'Abrir conversa': 'agentTasks.openChat',
     'Ver alterações': 'agentTasks.showDiff',
     'Ver log': 'agentTasks.openLog',
     'Abrir worktree': 'agentTasks.openWorktree',
+    'Editar tarefa': 'agentTasks.editTask',
     'Rodar de novo': 'agentTasks.retry',
   };
   if (pick) {
