@@ -396,6 +396,10 @@ export const agentTaskMessages = pgTable(
     content: text("content").notNull(),
     // Continuação: modelo pedido pelo usuário. Resposta: modelo que respondeu (quando conhecido).
     model: text("model"),
+    // Agente da mensagem: quem respondeu, ou para quem o pedido foi (muda quando o executor é trocado no meio da tarefa).
+    agent: taskAgent("agent"),
+    // Ao trocar de executor, o usuário pediu para levar o contexto (o que foi feito e a tarefa); a máquina que executa o monta.
+    loadContext: boolean("load_context").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("agent_task_messages_task_created_idx").on(table.taskId, table.createdAt)],
