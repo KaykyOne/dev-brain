@@ -62,7 +62,8 @@ export function NewTaskDialog({ projects, defaultProject }: { projects: TaskProj
     },
   });
 
-  const branchMode = useWatch({ control, name: "branchMode" });
+  // ai: a IA cria a branch (vira branchMode "new" sem nome) · new: nome definido por você · existing: já existe.
+  const [branchUi, setBranchUi] = useState<"ai" | "new" | "existing">("ai");
   const agent = useWatch({ control, name: "agent" }) ?? "claude";
   const suggestions = MODEL_SUGGESTIONS[agent];
   const projectItems = Object.fromEntries(activeProjects.map((p) => [p.slug, p.name]));
@@ -70,6 +71,10 @@ export function NewTaskDialog({ projects, defaultProject }: { projects: TaskProj
 
   async function onSubmit(values: CreateTaskInput) {
     if (fileError) return;
+    if (branchUi === "new" && !(values.branch ?? "").trim()) {
+      setError("branch", { message: 'Informe o nome da branch, ou escolha "A IA cria".' });
+      return;
+    }
     const form = new FormData();
     for (const [key, value] of Object.entries(values)) form.set(key, String(value ?? ""));
     for (const { file } of files) form.append("attachments", file, file.name);
@@ -280,23 +285,28 @@ export function NewTaskDialog({ projects, defaultProject }: { projects: TaskProj
 
             <Field>
               <FieldLabel>Branch</FieldLabel>
-              <Controller
-                control={control}
-                name="branchMode"
-                render={({ field }) => (
-                  <Tabs value={field.value} onValueChange={(value) => field.onChange(value)}>
-                    <TabsList>
-                      <TabsTrigger value="new">
-                        <PlusIcon /> Nova branch
-                      </TabsTrigger>
-                      <TabsTrigger value="existing">
-                        <GitBranchIcon /> Branch existente
-                      </TabsTrigger>
-                    </TabsList>
-                  </Tabs>
-                )}
-              />
-              {branchMode === "existing" ? (
+              <Tabs
+                value={branchUi}
+                onValueChange={(value) => {
+                  const mode = value as "ai" | "new" | "existing";
+                  setBranchUi(mode);
+                  setValue("branchMode", mode === "existing" ? "existing" : "new");
+                  if (mode === "ai") setValue("branch", "");
+                }}
+              >
+                <TabsList>
+                  <TabsTrigger value="ai">
+                    <SparklesIcon /> A IA cria
+                  </TabsTrigger>
+                  <TabsTrigger value="new">
+                    <PlusIcon /> Nome manual
+                  </TabsTrigger>
+                  <TabsTrigger value="existing">
+                    <GitBranchIcon /> Existente
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+              {branchUi === "existing" ? (
                 <Field data-invalid={!!errors.branch}>
                   <Input placeholder="feat/minha-branch" className="font-mono" aria-invalid={!!errors.branch} aria-label="Nome da branch" {...register("branch")} />
                   <FieldDescription>Se ela existir só no remoto, a extensão cria a branch local rastreando a remota.</FieldDescription>
@@ -304,18 +314,25 @@ export function NewTaskDialog({ projects, defaultProject }: { projects: TaskProj
                 </Field>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <Field data-invalid={!!errors.branch}>
-                    <FieldLabel htmlFor="task-branch" className="font-normal text-muted-foreground">
-                      Nome (opcional)
-                    </FieldLabel>
-                    <Input id="task-branch" placeholder="A IA escolhe" className="font-mono" aria-invalid={!!errors.branch} {...register("branch")} />
-                    <FieldError errors={[errors.branch]} />
-                  </Field>
-                  <Field data-invalid={!!errors.baseBranch}>
+                  {branchUi === "new" && (
+                    <Field data-invalid={!!errors.branch}>
+                      <FieldLabel htmlFor="task-branch" className="font-normal text-muted-foreground">
+                        Nome da branch
+                      </FieldLabel>
+                      <Input id="task-branch" placeholder="feat/minha-tarefa" className="font-mono" aria-invalid={!!errors.branch} {...register("branch")} />
+                      <FieldError errors={[errors.branch]} />
+                    </Field>
+                  )}
+                  <Field data-invalid={!!errors.baseBranch} className={branchUi === "ai" ? "sm:col-span-2" : undefined}>
                     <FieldLabel htmlFor="task-base" className="font-normal text-muted-foreground">
                       A partir de
                     </FieldLabel>
                     <Input id="task-base" placeholder="branch atual" className="font-mono" aria-invalid={!!errors.baseBranch} {...register("baseBranch")} />
+                    {branchUi === "ai" && (
+                      <FieldDescription>
+                        A IA cria a branch seguindo as skills e convenções do projeto (como a do MCP). O trabalho começa numa cópia isolada a partir desta base.
+                      </FieldDescription>
+                    )}
                     <FieldError errors={[errors.baseBranch]} />
                   </Field>
                 </div>
