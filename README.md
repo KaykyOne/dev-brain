@@ -239,7 +239,8 @@ tarefa, a conversa, o log ao vivo e as ações de cancelar, reordenar, editar, r
 
 - O *claim* da próxima tarefa é atômico (`FOR UPDATE SKIP LOCKED`): duas máquinas nunca pegam a mesma.
 - Duas tarefas da mesma branch no mesmo projeto não rodam ao mesmo tempo.
-- Uma continuação de conversa só é entregue à **máquina que tem a sessão** do agente.
+- Uma continuação de conversa só é entregue à **máquina que já executou a tarefa** (é onde estão a sessão do agente, a branch e o código).
+- **Trocar de executor** no meio da tarefa (por exemplo, do Claude para o Codex quando o limite acaba) abre uma sessão nova no outro agente, na mesma branch, e pode levar o contexto: a máquina que executa monta o resumo do que foi feito.
 - Sem sinal de vida por **2 minutos**, a tarefa em execução vira falha, e você é avisado no sino.
 - Anexos: até 10 arquivos, 10 MB cada e 25 MB por tarefa, guardados no PostgreSQL. Só imagens raster abrem inline; o
   resto sempre baixa.
@@ -261,10 +262,10 @@ do painel, e nesse caso as escritas só valem para a mesma origem.
 | `POST /api/tasks/:id` | Comandos do usuário: `cancel`, `retry`, `up`, `down` |
 | `PUT /api/tasks/:id` | Edita uma tarefa com erro ou cancelada (não a coloca na fila) |
 | `DELETE /api/tasks/:id` | Exclui a tarefa (menos se estiver em execução) |
-| `POST /api/tasks/:id/messages` | Continua a conversa: a tarefa volta à fila na máquina da sessão |
+| `POST /api/tasks/:id/messages` | Continua a conversa: a tarefa volta à fila na máquina que a executou. Com `agent`, troca o executor (sessão nova); com `loadContext`, leva o contexto |
 | `GET /api/tasks/:id/attachments/:attachmentId` | Baixa um anexo |
 
-Tabelas: `agent_tasks`, `agent_task_attachments` e `agent_task_messages` (migrations `0013` e `0014`, aplicadas sozinhas
+Tabelas: `agent_tasks`, `agent_task_attachments` e `agent_task_messages` (migrations `0013` a `0015`, aplicadas sozinhas
 quando o servidor sobe).
 
 ### Usando
