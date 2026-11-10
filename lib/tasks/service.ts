@@ -53,7 +53,19 @@ export type TaskView = {
   messages?: TaskMessageView[];
 };
 
-export type TaskMessageView = { id: string; role: "user" | "agent" | "plan"; content: string; model: string | null; createdAt: string };
+export type TaskMessageView = {
+  id: string;
+  role: "user" | "agent" | "plan";
+  content: string;
+  model: string | null;
+  /** Quem respondeu, ou para quem o pedido foi (muda ao trocar de executor). Nulo em mensagens antigas. */
+  agent: AgentName | null;
+  /** Ao trocar de executor, o usuário pediu para levar o contexto. */
+  loadContext: boolean;
+  createdAt: string;
+};
+
+type AgentName = AgentTask["agent"];
 
 type NewAttachment = { name: string; mimeType: string; content: Buffer };
 
@@ -93,7 +105,8 @@ function toView(
     execModel: row.execModel,
     planFirst: row.planFirst,
     hasSession: !!row.sessionId,
-    isFollowUp: row.status === "queued" && !!row.sessionId,
+    // Na fila e já executada por alguma máquina: é uma continuação (inclusive a que troca de executor, sem sessão).
+    isFollowUp: row.status === "queued" && !!row.runner,
     ...(withLog ? { logTail: row.logTail, plan: row.plan, sessionId: row.sessionId } : {}),
   };
 }
@@ -104,7 +117,15 @@ async function messagesFor(taskId: string): Promise<TaskMessageView[]> {
     .from(agentTaskMessages)
     .where(eq(agentTaskMessages.taskId, taskId))
     .orderBy(asc(agentTaskMessages.createdAt));
-  return rows.map((m) => ({ id: m.id, role: m.role, content: m.content, model: m.model, createdAt: m.createdAt.toISOString() }));
+  return rows.map((m) => ({
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    model: m.model,
+    agent: m.agent,
+    loadContext: m.loadContext,
+    createdAt: m.createdAt.toISOString(),
+  }));
 }
 
 async function attachmentsFor(taskIds: string[]): Promise<Map<string, AttachmentInfo[]>> {
@@ -271,7 +292,7 @@ export async function claimNextTask(ownerId: string, slugs: string[], runner: st
           inArray(projects.slug, slugs),
           eq(projects.active, true),
           // Continuação de conversa: a sessão do agente só existe na máquina que executou.
-          sql`(${agentTasks.sessionId} is null or ${agentTasks.runner} = ${runner})`,
+          sql`(${agentTasks.runner} is null or ${agentTasks.runner} = ${runner})`,
           sql`not exists (
             select 1 from agent_tasks r
             where r.project_id = ${agentTasks.projectId}
@@ -363,7 +384,7 @@ export async function reportProgress(
 
     // Conversa: o plano (uma vez) e a resposta do agente ao fim de cada execução.
     if (progress.plan && progress.plan !== before?.plan) {
-      await tx.insert(agentTaskMessages).values({ taskId: id, role: "plan", content: progress.plan, model: row.planModel, createdAt: now });
+      await tx.insert(agentTaskMessages).values({ taskId: id, role: "plan", content: progress.plan, model: row.planModel, agent: row.agent, createdAt: now });
     }
     if (final) {
       const content =
@@ -376,7 +397,7 @@ export async function reportProgress(
         .where(and(eq(agentTaskMessages.taskId, id), eq(agentTaskMessages.role, "user")))
         .orderBy(desc(agentTaskMessages.createdAt)).limit(1);
       await tx.insert(agentTaskMessages).values({ taskId: id, role: "agent", content,
-        model: lastUser?.model || row.execModel, createdAt: new Date(now.getTime() + 1) });
+        model: lastUser?.model || row.execModel, agent: row.agent, createdAt: new Date(now.getTime() + 1) });
     }
 
     return row;
@@ -481,20 +502,29 @@ export async function runTaskCommand(ownerId: string, id: string, command: TaskC
 export async function addFollowUp(
   ownerId: string,
   id: string,
-  { content, model }: { content: string; model: string },
+  { content, model, agent, loadContext }: { content: string; model: string; agent?: AgentName; loadContext?: boolean },
 ): Promise<ActionResult> {
   return db.transaction(async (tx) => {
     const [task] = await tx
-      .select({ status: agentTasks.status, sessionId: agentTasks.sessionId, resultBranch: agentTasks.resultBranch })
+      .select({ status: agentTasks.status, sessionId: agentTasks.sessionId, resultBranch: agentTasks.resultBranch, agent: agentTasks.agent })
       .from(agentTasks)
       .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId)))
       .limit(1)
       .for("update");
     if (!task) return fail("Tarefa não encontrada");
     if (task.status === "queued" || task.status === "running") return fail("Aguarde a execução atual terminar");
-    if (!task.sessionId) return fail("Esta execução não deixou sessão para continuar. Use Rodar de novo.");
+    // Trocar de executor abre uma sessão nova no outro agente: as sessões não passam de uma CLI para a outra.
+    const switching = !!agent && agent !== task.agent;
+    if (!switching && !task.sessionId) return fail("Esta execução não deixou sessão para continuar. Troque de executor ou use Rodar de novo.");
 
-    await tx.insert(agentTaskMessages).values({ taskId: id, role: "user", content, model: model || null });
+    await tx.insert(agentTaskMessages).values({
+      taskId: id,
+      role: "user",
+      content,
+      model: model || null,
+      agent: switching ? agent : task.agent,
+      loadContext: switching && !!loadContext,
+    });
     await tx.update(agentTasks).set({
       status: "queued",
       position: Date.now(),
@@ -506,6 +536,9 @@ export async function addFollowUp(
       finishedAt: null,
       cancelRequestedAt: null,
       ...(task.resultBranch ? { branchMode: "existing" as const, branch: task.resultBranch } : {}),
+      // Os modelos eram do agente anterior: valem os do novo (o escolhido agora, ou o padrão da CLI). O `runner` fica:
+      // o código e a branch estão na máquina que executou, então só ela pega a continuação.
+      ...(switching ? { agent, sessionId: null, planModel: null, execModel: model || null } : {}),
     }).where(eq(agentTasks.id, id));
     return { ok: true, data: undefined };
   });

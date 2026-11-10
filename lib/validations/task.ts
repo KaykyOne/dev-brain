@@ -16,8 +16,34 @@ export const TASK_AGENT_LABELS: Record<(typeof TASK_AGENTS)[number], string> = {
 };
 
 /** Sugestões de modelo por agente (o campo aceita qualquer alias/id que a CLI entenda). */
-export const MODEL_SUGGESTIONS: Record<(typeof TASK_AGENTS)[number], string[]> = {
-  claude: ["opus", "sonnet", "haiku"],
+export type TaskAgentId = (typeof TASK_AGENTS)[number];
+
+/**
+ * Modelos para escolher no painel. O Claude aceita apelidos (sempre o mais novo) e IDs completos. O painel não enxerga as
+ * CLIs, então não conhece os modelos do Codex da sua conta: para ele há "Padrão da CLI" e "Outro" (digitar o ID). A
+ * extensão do VS Code lista todos os modelos do Codex, lidos da própria CLI.
+ */
+export const MODEL_OPTIONS: Record<TaskAgentId, { id: string; label: string }[]> = {
+  claude: [
+    { id: "opus", label: "Opus" },
+    { id: "sonnet", label: "Sonnet" },
+    { id: "haiku", label: "Haiku" },
+    { id: "fable", label: "Fable" },
+    { id: "best", label: "Best" },
+    { id: "opusplan", label: "Opus Plan" },
+    { id: "opus[1m]", label: "Opus · contexto de 1M" },
+    { id: "sonnet[1m]", label: "Sonnet · contexto de 1M" },
+    { id: "fable[1m]", label: "Fable · contexto de 1M" },
+    { id: "claude-fable-5-1", label: "Fable 5.1" },
+    { id: "claude-opus-5-5", label: "Opus 5.5" },
+    { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+    { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+  ],
+  codex: [],
+};
+
+export const MODEL_SUGGESTIONS: Record<TaskAgentId, string[]> = {
+  claude: MODEL_OPTIONS.claude.map((m) => m.id),
   codex: [],
 };
 
@@ -126,6 +152,10 @@ export const taskMessageSchema = z.object({
   content: z.string().trim().min(1, "Escreva a mensagem").max(50_000, "Máximo de 50 mil caracteres"),
   // Modelo para esta continuação (vazio = o de execução da tarefa).
   model: modelName,
+  // Trocar o executor no meio da tarefa: abre uma sessão nova no outro agente.
+  agent: z.enum(TASK_AGENTS).optional(),
+  // Ao trocar, levar o contexto (o pedido, o plano, a conversa e o que já mudou no código).
+  loadContext: flag,
 });
 
 export const taskCommandSchema = z.object({

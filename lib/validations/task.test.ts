@@ -50,6 +50,20 @@ describe("modelos e planejamento", () => {
   });
 });
 
+describe("taskMessageSchema: trocar de executor", () => {
+  it("aceita o agente novo e o pedido de carregar contexto (inclusive como texto do multipart)", () => {
+    expect(taskMessageSchema.parse({ content: "continue", agent: "codex", loadContext: true })).toMatchObject({ agent: "codex", loadContext: true });
+    expect(taskMessageSchema.parse({ content: "continue", loadContext: "true" }).loadContext).toBe(true);
+    const plain = taskMessageSchema.parse({ content: "continue" });
+    expect(plain.agent).toBeUndefined();
+    expect(plain.loadContext).toBe(false);
+  });
+
+  it("recusa agente desconhecido", () => {
+    expect(taskMessageSchema.safeParse({ content: "continue", agent: "gemini" }).success).toBe(false);
+  });
+});
+
 describe("taskMessageSchema", () => {
   it("exige conteúdo", () => {
     expect(taskMessageSchema.safeParse({ content: "  " }).success).toBe(false);
