@@ -107,7 +107,7 @@ stateDiagram-v2
     Pendente --> Cancelada: cancelar
     Ativa --> Cancelada: interromper
     Concluída --> Pendente: continuar a conversa
-    Falha --> Pendente: rodar de novo
+    Falha --> Pendente: continuar ou trocar de executor
     Cancelada --> Pendente: rodar de novo
 ```
 
@@ -156,8 +156,8 @@ local ou remota. A tarefa roda numa cópia isolada (worktree), então o seu chec
 <td valign="top">
 
 ### 🧠 Um modelo para planejar, outro para executar
-Use um modelo forte para planejar e um barato para executar, do mesmo fornecedor. Marque **Planejar antes de executar**
-e o plano é gerado (só leitura) e entregue ao modelo de execução.
+Escolha em **uma lista com todos os modelos** do Claude e do Codex da sua conta: um forte para planejar e um barato para
+executar. Com **Planejar antes de executar**, o plano é gerado (só leitura) e entregue ao modelo de execução.
 
 </td>
 <td valign="top">
@@ -216,6 +216,22 @@ chega no sino do painel.
 
 </td>
 </tr>
+<tr>
+<td valign="top">
+
+### 🔀 Troque de executor no meio
+Acabou o limite do Claude? No chat, **passe a tarefa para o Codex** (ou o contrário) e use **Carregar contexto** para
+levar o pedido, o plano, a conversa e o que já mudou no código. O trabalho continua na mesma branch.
+
+</td>
+<td valign="top">
+
+### 📊 Limites de uso
+Veja no chat quanto você já **usou e quanto ainda tem** do Claude Code e do Codex, na janela de 5 horas e na semana, com
+o horário em que cada uma reinicia, como nos chats da Anthropic e da OpenAI.
+
+</td>
+</tr>
 </table>
 
 ### 💬 A conversa de cada tarefa
@@ -233,6 +249,49 @@ A continuação usa o ID da sessão salvo na execução anterior (`claude --resu
 - ela precisa acontecer **na máquina que executou a tarefa** (no DevBrain, a continuação fica na fila para essa máquina);
 - se a branch foi apagada, o pedido falha com uma mensagem clara em vez de recomeçar do zero;
 - tarefas antigas, sem ID de sessão salvo, não podem ser retomadas: use **Rodar de novo**, que inicia uma conversa nova.
+
+### 🔀 Trocar o executor no meio da tarefa
+
+Com a tarefa **parada** (concluída, com falha ou cancelada), o compositor do chat tem o seletor **Claude Code | Codex**.
+Escolher o outro agente, por exemplo quando o limite do primeiro acabou, passa a tarefa para ele:
+
+- o novo agente começa uma **sessão nova** na **mesma branch e no mesmo workspace**: sessões não passam de uma CLI para a
+  outra, então ele não tem a memória da conversa anterior;
+- o botão **Carregar contexto** (ligado por padrão ao trocar) leva o que ele precisa para continuar:
+
+| O contexto inclui | |
+|---|---|
+| **O pedido** | as instruções originais e os anexos |
+| **O plano** | se a tarefa tinha planejamento |
+| **A conversa** | as respostas e os seus pedidos, descartando as mais antigas se for muito grande |
+| **O que mudou no código** | os commits da tarefa, os arquivos alterados e o que ainda não foi commitado, por repositório |
+
+- **Ver o contexto que será enviado** mostra o texto antes de você mandar. Desligue o botão para enviar só a sua mensagem;
+- os modelos são de cada agente, então vale o que você escolher para o novo (ou o padrão da CLI);
+- a conversa marca **Executor trocado: Claude Code → Codex**, e cada resposta mostra quem a deu;
+- no DevBrain, a continuação fica na fila para a **máquina que executou** (é lá que estão a branch e o código).
+
+Também dá para trocar de executor pelo painel do DevBrain (o contexto é montado na máquina que executa).
+
+### 📊 Limites de uso
+
+O botão **Uso** no topo do chat mostra a janela mais cheia do agente da tarefa (por exemplo, **Uso 63%**) e, ao clicar,
+abre o painel com os **dois agentes**: quanto já foi **usado**, quanto **resta**, e quando cada janela reinicia.
+
+| Agente | Janelas | De onde vem |
+|---|---|---|
+| **Claude Code** | sessão de 5 horas, semana (todos os modelos) e semana por modelo (ex.: Fable) | `claude -p "/usage"` (~3 s) |
+| **Codex** | janela de 5 horas e semana, mais plano e créditos | `codex app-server`, ao vivo (`account/rateLimits/read`) |
+
+<div align="center">
+<img src="docs/screenshots/usage.png" alt="Painel de limites de uso do Claude Code e do Codex" width="640" />
+</div>
+
+A barra muda de cor: azul até 70%, amarela de 70% a 90% e vermelha acima disso. Os valores são do **seu plano em cada
+serviço**, atualizados ao abrir o painel (cache de 45 s), a cada minuto enquanto ele estiver aberto e no botão
+**Atualizar**. A extensão não lê credenciais: quem consulta é a própria CLI. Se o app-server do Codex não responder, ela
+mostra o último valor que o Codex gravou em disco, com um aviso. Com uma chave de API (sem plano), o painel avisa que não
+há limite de plano.
 
 ### 🌿 Quem cria a branch
 
@@ -285,8 +344,15 @@ Clicar no filtro ativo o desmarca e mostra tudo de novo.
 ### 🧠 Modelos e planejamento
 
 No formulário há dois campos: o **modelo de planejamento** (usado também por **Refinar com IA**) e o **modelo de
-execução**. Aceitam o alias ou o ID que a CLI do agente escolhido reconhece (por exemplo `opus`, `sonnet`, `haiku`);
-vazio usa o padrão da CLI. As sugestões do Codex incluem o modelo do seu `~/.codex/config.toml`.
+execução**. Cada um é uma **lista com todos os modelos disponíveis** do agente escolhido, mais **Padrão da CLI** e
+**Outro (digitar o ID)**, que aceita qualquer ID que a CLI reconheça. A mesma lista aparece na edição da tarefa e no chat.
+
+| Agente | De onde vem a lista |
+|---|---|
+| **Codex** | Todos os modelos que o Codex oferece à sua conta, lidos do `~/.codex/models_cache.json` que a própria CLI mantém (na ordem dela), mais o padrão do seu `config.toml`. |
+| **Claude Code** | Os apelidos que a CLI instalada aceita (`opus`, `sonnet`, `haiku`, `fable`, `best`, `opusplan` e as variantes `[1m]`), lidos de `claude -p "/model"` em segundo plano e guardados por 24 h, mais os IDs completos conhecidos (`claude-opus-5-5`...). |
+
+Para incluir outros modelos, use `agentTasks.claude.models` e `agentTasks.codex.models`.
 
 | Fase | Claude Code | Codex |
 |---|---|---|
@@ -434,10 +500,10 @@ As ações por tarefa (conversa, diff, log, trazer a branch, apagar a cópia etc
 | `agentTasks.planFirst` | `false` | Marcar "Planejar antes de executar" por padrão |
 | `agentTasks.claude.planModel` | `opus` | Modelo do Claude para planejar e refinar |
 | `agentTasks.claude.execModel` | vazio | Modelo do Claude para executar (vazio: padrão da CLI) |
-| `agentTasks.claude.models` | `opus`, `sonnet`, `haiku` | Sugestões do Claude nos formulários |
+| `agentTasks.claude.models` | `[]` | Modelos extras do Claude nas listas (a lista já traz os apelidos da CLI e os IDs conhecidos) |
 | `agentTasks.codex.planModel` | vazio | Modelo do Codex para planejar e refinar |
 | `agentTasks.codex.execModel` | vazio | Modelo do Codex para executar |
-| `agentTasks.codex.models` | `[]` | Sugestões do Codex (o padrão do `~/.codex/config.toml` já entra) |
+| `agentTasks.codex.models` | `[]` | Modelos extras do Codex nas listas (a lista já traz todos os da sua conta) |
 
 </details>
 
@@ -521,6 +587,24 @@ ou `git stash` e use **Trazer a branch para o meu checkout**.
 </details>
 
 <details>
+<summary><b>O medidor de uso mostra "indisponível"</b></summary>
+
+O Claude Code precisa estar instalado e logado (`claude auth login`), e o Codex também (`codex login`). Se o app-server do
+Codex não responder, o painel mostra o último valor salvo por ele, com um aviso. Contas com chave de API não têm limite de
+plano.
+
+</details>
+
+<details>
+<summary><b>Falta um modelo na lista</b></summary>
+
+A lista do Codex vem do cache da própria CLI (`~/.codex/models_cache.json`), que ela atualiza ao rodar; a do Claude, de
+`claude -p "/model"`, renovada a cada 24 h. Se o seu modelo não aparecer, escolha **Outro** e digite o ID, ou acrescente-o em
+`agentTasks.claude.models` / `agentTasks.codex.models`.
+
+</details>
+
+<details>
 <summary><b>"A branch já está aberta em ..."</b></summary>
 
 Uma branch não pode estar aberta em dois worktrees. Troque de branch nesse repositório, ou use outro nome para a tarefa.
@@ -556,7 +640,7 @@ projeto de novo e use **Rodar de novo**.
 ```bash
 npm install
 npm run compile   # compila para out/
-npm test          # 33 testes, com CLIs simuladas e git de verdade: sem chamadas pagas
+npm test          # 50 testes, com CLIs simuladas e git de verdade: sem chamadas pagas
 npm run package   # gera agent-tasks.vsix
 code --install-extension agent-tasks.vsix
 ```
@@ -572,6 +656,9 @@ src/
 ├── workspace.ts        detecta repositórios numa pasta pai
 ├── projects.ts         associa a pasta a um projeto do DevBrain
 ├── refine.ts           "Refinar com IA"
+├── models.ts           catálogo de modelos lido das CLIs (Codex: models_cache.json; Claude: /model)
+├── usage.ts            limites de uso (Claude: /usage; Codex: app-server)
+├── handoff.ts          contexto levado ao trocar de executor
 ├── chatPanel.ts        conversa da tarefa
 ├── newTaskPanel.ts     formulário de nova tarefa
 ├── editTaskPanel.ts    edição de tarefa com erro
