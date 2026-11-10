@@ -202,6 +202,8 @@ configuração vem do MCP que você já tem.
 | `repo_log` | Últimos commits do repositório |
 | `list_skills` · `get_skill` | Skills que valem para o projeto (o escopo mais específico vence) |
 | `propose_change` · `get_change` | Propõe uma alteração para revisão humana e consulta o estado dela |
+| `create_task` | Cadastra uma tarefa na fila de agentes (ex.: o Claude planeja e o Codex executa), só quando o usuário pede |
+| `list_tasks` · `get_task` | Lista as tarefas do projeto e consulta status, plano, resumo e conversa de uma delas |
 
 Todas, exceto `list_projects` e `create_project`, recebem `project` (o slug). Nunca há push: o repositório é local, e
 o conteúdo com cara de segredo é recusado.

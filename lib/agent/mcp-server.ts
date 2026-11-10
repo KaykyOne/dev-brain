@@ -22,6 +22,8 @@ import {
 } from "@/lib/skills/queries";
 import { skillRepoPath } from "@/lib/skills/paths";
 import { slugify, SLUG_PATTERN } from "@/lib/slug";
+import { createTask, getTask, listTasks } from "@/lib/tasks/service";
+import { createTaskSchema, TASK_AGENTS } from "@/lib/validations/task";
 import { recordMcpUsage } from "@/lib/usage";
 
 import type { AgentContext } from "./auth";
@@ -403,6 +405,109 @@ export function createMcpServer(context: AgentContext) {
         .limit(1);
 
       return proposal ? json(proposal) : error("Proposta não encontrada.");
+    }),
+  );
+
+  server.registerTool(
+    "create_task",
+    {
+      title: "Cadastrar tarefa na fila de agentes",
+      description:
+        "Cadastra uma tarefa na fila do projeto para a extensão Agent Tasks (VS Code) executar depois, numa branch " +
+        "isolada, com Claude Code ou Codex. Use SOMENTE quando o usuário pedir para criar/cadastrar a tarefa (ex.: você " +
+        "planeja e o Codex executa). Nada roda agora: a tarefa fica em `queued`. O `prompt` precisa ser autocontido, " +
+        "pois o executor não vê esta conversa: objetivo, arquivos/áreas envolvidos, critérios de aceite e restrições. " +
+        "Branch: sem `branch` a IA do executor cria (e sugere o nome); com `branch` e branch_mode=new o nome é manual; " +
+        "branch_mode=existing continua uma branch que já existe.",
+      inputSchema: {
+        project: projectArg,
+        title: z.string().trim().min(1).max(200).describe("Título curto da tarefa"),
+        prompt: z.string().trim().min(1).max(50_000).describe("Instruções completas para o agente executor"),
+        agent: z.enum(TASK_AGENTS).optional().describe("Quem executa: claude ou codex (padrão claude)"),
+        branch_mode: z.enum(["new", "existing"]).optional().describe("new (padrão) cria a branch; existing usa uma já existente"),
+        branch: z.string().trim().max(200).optional().describe("Nome da branch. Vazio com new = a IA cria. Obrigatório com existing"),
+        base_branch: z.string().trim().max(200).optional().describe("Branch de origem ao criar uma nova (padrão: a atual do repositório)"),
+        plan_model: z.string().trim().max(100).optional().describe("Modelo para planejar (alias ou id da CLI). Vazio = padrão"),
+        exec_model: z.string().trim().max(100).optional().describe("Modelo para executar (alias ou id da CLI). Vazio = padrão"),
+        plan_first: z.boolean().optional().describe("Gerar um plano antes de mexer no código (padrão false)"),
+      },
+    },
+    withProject("create_task", async (project, args) => {
+      const parsed = createTaskSchema.safeParse({
+        project: project.slug,
+        title: args.title,
+        prompt: args.prompt,
+        agent: args.agent,
+        branchMode: args.branch_mode,
+        branch: args.branch,
+        baseBranch: args.base_branch,
+        planModel: args.plan_model,
+        execModel: args.exec_model,
+        planFirst: args.plan_first,
+      });
+      if (!parsed.success) return error(z.prettifyError(parsed.error));
+
+      const result = await createTask({
+        ownerId: context.ownerId,
+        values: parsed.data,
+        attachments: [],
+        source: `mcp:${context.tokenName}`,
+      });
+      if (!result.ok) return error(result.fieldErrors ? Object.values(result.fieldErrors).flat().join(" ") : result.error);
+
+      const task = result.data;
+      return json({
+        task: { id: task.id, title: task.title, agent: task.agent, status: task.status, branchMode: task.branchMode, branch: task.branch },
+        url: `${env.APP_URL}/tasks?task=${task.id}`,
+        next_steps: ["A tarefa está na fila. A extensão Agent Tasks conectada ao DevBrain a executa; acompanhe com get_task."],
+      });
+    }),
+  );
+
+  server.registerTool(
+    "list_tasks",
+    {
+      title: "Listar tarefas do projeto",
+      description: "Lista as tarefas da fila do projeto (em execução e na fila primeiro) com status, agente e branch.",
+      inputSchema: {
+        project: projectArg,
+        status: z.enum(["queued", "running", "done", "failed", "cancelled"]).optional().describe("Filtra por status"),
+        limit: z.number().int().min(1).max(100).optional().describe("Quantidade (padrão 30)"),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    withProject("list_tasks", async (project, { status, limit }) => {
+      const all = await listTasks(context.ownerId, { projects: [project.slug] });
+      const tasks = all
+        .filter((task) => !status || task.status === status)
+        .slice(0, limit ?? 30)
+        .map((task) => ({
+          id: task.id,
+          title: task.title,
+          agent: task.agent,
+          status: task.status,
+          branch: task.resultBranch ?? task.branch,
+          createdAt: task.createdAt,
+          finishedAt: task.finishedAt,
+        }));
+      return json({ tasks });
+    }),
+  );
+
+  server.registerTool(
+    "get_task",
+    {
+      title: "Consultar tarefa",
+      description: "Detalhes de uma tarefa: status, plano, resumo do que foi feito, erro e a conversa com o agente.",
+      inputSchema: { project: projectArg, id: z.uuid() },
+      annotations: { readOnlyHint: true },
+    },
+    withProject("get_task", async (project, { id }) => {
+      const task = await getTask(context.ownerId, id);
+      if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
+
+      // Log bruto e id de sessão são detalhes do executor.
+      return json({ ...task, logTail: undefined, sessionId: undefined });
     }),
   );
 
