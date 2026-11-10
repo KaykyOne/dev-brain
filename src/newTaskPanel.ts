@@ -32,7 +32,8 @@ interface SubmitMsg {
   prompt: string;
   agent: AgentId;
   repo: string;
-  branchMode: 'new' | 'existing';
+  /** ai: a IA cria a branch · new: nome definido por você · existing: branch que já existe. */
+  branchMode: 'ai' | 'new' | 'existing';
   newBranch: string;
   base: string;
   existing: string;
@@ -240,11 +241,14 @@ export class NewTaskPanel {
       throw new Error(`A pasta ${repo.name} não está associada a um projeto do DevBrain.`);
     }
 
-    const branch = (m.branchMode === 'existing' ? m.existing : m.newBranch).trim();
+    const branch = (m.branchMode === 'existing' ? m.existing : m.branchMode === 'new' ? m.newBranch : '').trim();
     if (m.branchMode === 'existing' && !branch) {
       throw new Error('Escolha uma branch.');
     }
-    if (m.branchMode === 'new' && branch) {
+    if (m.branchMode === 'new' && !branch) {
+      throw new Error('Informe o nome da branch, ou escolha "A IA cria".');
+    }
+    if (m.branchMode === 'new') {
       if (!(await isValidBranchName(path.resolve(repo.root, repo.repos[0] ?? '.'), branch))) {
         throw new Error(`"${branch}" não é um nome de branch válido.`);
       }
@@ -282,9 +286,10 @@ export class NewTaskPanel {
       agent: (m.agent === 'codex' ? 'codex' : 'claude') as AgentId,
       repoRoot: repo.root,
       project: repo.project,
-      branchMode: m.branchMode,
+      // Nome vazio em "new" significa que a IA cria a branch.
+      branchMode: m.branchMode === 'existing' ? ('existing' as const) : ('new' as const),
       branch,
-      baseBranch: m.branchMode === 'new' ? m.base : '',
+      baseBranch: m.branchMode === 'existing' ? '' : m.base,
       useWorktree: !!m.useWorktree,
       attachments,
       planModel,
@@ -436,15 +441,16 @@ const FORM_BODY = /* html */ `
     <div class="field">
       <span class="label">Branch</span>
       <div><div class="tabs-list" role="tablist">
-        <button type="button" class="tabs-trigger" role="tab" data-mode="new"><span data-icon="plus" data-cls="sm"></span>Nova branch</button>
-        <button type="button" class="tabs-trigger" role="tab" data-mode="existing"><span data-icon="branch" data-cls="sm"></span>Branch existente</button>
+        <button type="button" class="tabs-trigger" role="tab" data-mode="ai"><span data-icon="sparkles" data-cls="sm"></span>A IA cria</button>
+        <button type="button" class="tabs-trigger" role="tab" data-mode="new"><span data-icon="plus" data-cls="sm"></span>Nome manual</button>
+        <button type="button" class="tabs-trigger" role="tab" data-mode="existing"><span data-icon="branch" data-cls="sm"></span>Existente</button>
       </div></div>
 
       <div class="branch-panel" id="newBox">
         <div class="field-row">
-          <div class="field">
-            <label class="label" for="newBranch">Nome <span class="optional">(opcional)</span></label>
-            <input class="input mono" id="newBranch" autocomplete="off" spellcheck="false">
+          <div class="field" id="nameField" hidden>
+            <label class="label" for="newBranch">Nome da branch</label>
+            <input class="input mono" id="newBranch" autocomplete="off" spellcheck="false" placeholder="feat/minha-tarefa">
           </div>
           <div class="field">
             <label class="label" for="base">A partir de</label>
@@ -482,7 +488,7 @@ const FORM_BODY = /* html */ `
 `;
 
 const FORM_SCRIPT = /* js */ `
-  let repos = [], defaults = {}, agent = 'claude', mode = 'new', queueMode = 'local', limits = {}, files = [];
+  let repos = [], defaults = {}, agent = 'claude', mode = 'ai', queueMode = 'local', limits = {}, files = [];
 
   document.querySelectorAll('[data-icon]').forEach((el) => { el.outerHTML = icon(el.dataset.icon, el.dataset.cls || ''); });
   $('headIcon').innerHTML = icon('bot');
@@ -529,8 +535,10 @@ const FORM_SCRIPT = /* js */ `
   function setMode(v) {
     mode = v;
     document.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.mode === v)));
-    $('newBox').hidden = v !== 'new';
+    $('newBox').hidden = v === 'existing';
+    $('nameField').hidden = v !== 'new';
     $('existingBox').hidden = v !== 'existing';
+    updatePreview();
   }
   document.querySelectorAll('[data-agent]').forEach((b) => b.addEventListener('click', () => setAgent(b.dataset.agent)));
   document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
@@ -634,12 +642,13 @@ const FORM_SCRIPT = /* js */ `
     return t.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'tarefa';
   }
   function updatePreview() {
-    const auto = (defaults.prefix || 'ai/') + slug($('title').value || 'tarefa');
-    $('newBranch').placeholder = auto;
     const typed = $('newBranch').value.trim();
-    $('preview').innerHTML = icon('branch', 'xs') + (typed
-      ? 'Cria <code>' + esc(typed) + '</code> a partir de <code>' + esc($('base').value) + '</code>'
-      : 'Nome provisório <code>' + esc(auto) + '</code>. A IA sugere um nome descritivo ao terminar.');
+    const base = esc($('base').value);
+    $('preview').innerHTML = icon('branch', 'xs') + (mode === 'ai'
+      ? 'A IA cria a branch seguindo as skills e convenções do projeto (como a do MCP). A cópia isolada parte de <code>' + base + '</code>.'
+      : typed
+        ? 'Cria <code>' + esc(typed) + '</code> a partir de <code>' + base + '</code>'
+        : 'Informe o nome da branch a criar a partir de <code>' + base + '</code>.');
   }
   function updateCounter() {
     const n = $('prompt').value.trim().length;
@@ -694,7 +703,7 @@ const FORM_SCRIPT = /* js */ `
       $('repoBox').hidden = repos.length < 2;
       fillBranches();
       setAgent(defaults.agent);
-      setMode('new');
+      setMode('ai');
       $('useWorktree').checked = !!defaults.useWorktree;
       updatePreview();
     } else if (data.type === 'repos') {

@@ -116,7 +116,7 @@ export class ChatPanel {
         prompt: task.prompt,
         agent: AGENT_LABEL[task.agent],
         status: task.status,
-        branch: task.branch ?? task.requestedBranch ?? (task.branchMode === 'new' ? 'nova branch' : ''),
+        branch: task.branch ?? task.requestedBranch ?? (task.branchMode === 'new' ? 'a IA cria' : ''),
         planModel: task.planModel ?? '',
         execModel: task.execModel ?? '',
         planFirst: !!task.planFirst,
