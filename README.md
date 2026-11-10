@@ -1,152 +1,537 @@
-# Agent Tasks
+<div align="center">
 
-Fila de tarefas para **Claude Code** e **Codex** dentro do VS Code. Você cadastra uma tarefa, escolhe a branch (uma existente ou uma nova) e o agente executa em segundo plano. Quando termina, você recebe uma notificação.
+# 🤖 Agent Tasks
 
-## Como usar
+### Uma fila de tarefas para o Claude Code e o Codex, direto no VS Code.
 
-1. Abra o ícone **Agent Tasks** na barra lateral e clique em **+** (ou rode `Agent Tasks: Nova tarefa`).
-2. Preencha o título e a descrição, escolha o agente e a branch:
-   - **Nova branch**: digite um nome, ou deixe o campo vazio para a IA sugerir um nome descritivo ao terminar (ex.: `feat/paginacao-pedidos`). A branch nasce a partir da base que você escolher.
-   - **Branch existente**: escolha uma branch local ou remota. Para uma remota, a extensão cria a branch local rastreando ela.
-3. **Adicionar à fila**. As tarefas rodam uma de cada vez (ajuste em `agentTasks.maxParallel`).
-4. Ao terminar, aparece uma notificação com o resumo e os botões **Abrir conversa**, **Ver alterações** e **Ver log**.
+Cadastre a tarefa, escolha a branch e vá fazer outra coisa. O agente executa numa **cópia isolada**, commita e avisa
+quando termina. Depois, você **continua a conversa** de onde ele parou, com o contexto intacto.
 
-Cada tarefa roda, por padrão, num **git worktree isolado**, então seu checkout atual fica intocado e você pode continuar trabalhando. Exceção: se a branch escolhida já está aberta em algum lugar (por exemplo, é a sua branch atual), a tarefa roda lá mesmo.
+![VS Code](https://img.shields.io/badge/VS%20Code-%E2%89%A51.90-007acc?logo=visualstudiocode&logoColor=white)
+![Claude Code](https://img.shields.io/badge/Claude%20Code-suportado-d97757)
+![Codex](https://img.shields.io/badge/Codex-suportado-10a37f)
+![DevBrain](https://img.shields.io/badge/DevBrain-integrado-7c3aed)
+![TypeScript](https://img.shields.io/badge/TypeScript-5-3178c6?logo=typescript&logoColor=white)
+![Licença](https://img.shields.io/badge/licen%C3%A7a-MIT-green)
 
-Ao terminar, as alterações que ficaram pendentes são commitadas na branch da tarefa (`agentTasks.autoCommit`). A extensão nunca faz push.
+[Como funciona](#-como-funciona) ·
+[Em 3 passos](#-em-3-passos) ·
+[Recursos](#-recursos) ·
+[DevBrain](#-integração-com-o-devbrain) ·
+[Configurações](#-configurações) ·
+[Problemas comuns](#-problemas-comuns)
 
-## Modelos, planejamento e conversa
+<br/>
 
-No formulário, escolha o **modelo de planejamento** (também usado por **Refinar com IA**) e o **modelo de execução**.
-Os dois usam a CLI do agente selecionado: Claude Code ou Codex. Os campos aceitam aliases ou IDs reconhecidos pela
-CLI; vazio usa o padrão dela. As sugestões do Codex incluem o modelo configurado em `~/.codex/config.toml`.
+<img src="docs/screenshots/sidebar.png" alt="Fila de tarefas na barra lateral do VS Code" width="300" />
 
-**Refinar com IA** reescreve as instruções antes de criar a tarefa, consultando o código com ferramentas de leitura.
-Você pode revisar o texto, editar e desfazer. **Planejar antes de executar** gera um plano e, em seguida, passa esse
-plano ao modelo de execução automaticamente. Não há pausa para aprovação entre essas duas fases.
+</div>
 
-Depois da execução, clique no card ou em **Abrir conversa** para ver pedido, plano e respostas. Envie ajustes na
-mesma conversa, opcionalmente escolhendo outro modelo do mesmo agente. A extensão retoma o ID da sessão anterior,
-com o contexto salvo pela CLI, no mesmo diretório e branch. No DevBrain, a continuação fica na fila para a máquina
-que executou a tarefa; ela precisa estar com o projeto original aberto. Se a pasta, branch ou sessão foi removida,
-use **Rodar de novo**, que inicia outra conversa. Sessões antigas sem ID salvo não podem ser retomadas.
+---
 
-## Corrigir uma tarefa com erro ou cancelada
+## 🧠 Por que existe
 
-Use **Editar tarefa** no card, na conversa ou na notificação de falha. Você pode corrigir título, instruções,
-agente e modelos. A branch, os anexos e o diagnóstico da tentativa anterior são mantidos. Salvar mantém a tarefa
-parada; **Rodar de novo** inicia uma nova sessão com as alterações. Durante uma execução, interrompa e aguarde o
-cancelamento concluir antes de editar.
+Pedir uma tarefa a um agente de código costuma significar ficar olhando o terminal, ou bagunçar o seu checkout enquanto
+ele trabalha. O **Agent Tasks** resolve isso:
 
-Se uma CLI falhar, a conversa mostra seu diagnóstico e o código de saída, com orientação quando a causa é
-reconhecida (autenticação, modelo ou limite). O log completo continua disponível em **Ver log**.
+- cada tarefa vira um item numa **fila**, e o agente executa uma de cada vez (ou quantas você permitir);
+- cada execução acontece numa **branch própria**, numa cópia isolada (`git worktree`) do repositório, então o seu
+  checkout continua intocado e você pode seguir trabalhando;
+- no fim, o trabalho é **commitado na branch**, você recebe uma **notificação** com o resumo, e a **conversa fica
+  guardada** para você pedir ajustes depois, sem perder o contexto;
+- com o [DevBrain](#-integração-com-o-devbrain) conectado, as tarefas ficam num servidor: dá para cadastrar pelo
+  navegador (inclusive do celular) e a extensão executa assim que estiver com o projeto aberto.
 
-## Vários repositórios num projeto (pasta pai)
+> **A extensão nunca faz push nem abre PR.** O prompt também instrui o agente a não fazer. O que sai da sua máquina é só
+> o que as próprias CLIs (Claude Code e Codex) e o DevBrain que você configurou enviam.
 
-Abra o VS Code na pasta que contém os repositórios (ex.: `loja/` com `front/`, `back/`, `admin/`...). A extensão
-encontra os repositórios até 2 níveis abaixo e trata a pasta como um workspace só:
+## 🔁 Como funciona
 
-- a tarefa usa **a mesma branch em todos os repositórios**, cada um partindo da sua própria branch base;
-- o agente roda na pasta pai e enxerga todos os repositórios (os arquivos soltos da pasta, como `AGENTS.md`, vão junto);
-- no fim, cada repositório alterado ganha o seu commit. Nos que o agente **não** alterou, a branch criada é removida;
-- "Ver alterações" mostra o diff separado por repositório.
+```mermaid
+flowchart LR
+    subgraph Voce["Você"]
+        VS["🧩 VS Code<br/>Agent Tasks"]
+        Web["🖥️ Painel do DevBrain<br/>(opcional)"]
+    end
 
-No DevBrain, a pasta pai corresponde a **um projeto**: o slug vem do `AGENTS.md` da pasta pai ou, se ela não tiver,
-dos repositórios dentro dela (quando todos indicam o mesmo projeto).
+    Fila[("📋 Fila de tarefas<br/>local ou no DevBrain")]
 
-## Anexos
+    subgraph Maquina["Sua máquina"]
+        WT["🌿 Worktree isolado<br/>branch própria"]
+        Agente["🤖 Claude Code / Codex"]
+    end
 
-Dá para anexar imagens e arquivos às instruções: arraste para a área de anexos, **cole um print com Ctrl+V** no campo de
-instruções ou escolha do computador (até 10 arquivos, 10 MB cada). Os anexos ficam fora do repositório (não entram no
-commit) e são passados ao agente: o Claude Code recebe acesso à pasta e o Codex recebe as imagens com `--image`.
+    VS -- "cadastra" --> Fila
+    Web -- "cadastra" --> Fila
+    Fila -- "próxima da fila" --> Agente
+    Agente -- "lê e altera" --> WT
+    WT -- "commit na branch" --> Aviso["🔔 Notificação + resumo"]
+    Aviso -- "continuar a conversa" --> Agente
+```
 
-## Integração com o DevBrain
+O ciclo de uma tarefa, passo a passo, com o DevBrain conectado:
 
-Com o DevBrain conectado, as tarefas ficam guardadas no servidor:
+```mermaid
+sequenceDiagram
+    actor U as Você
+    participant D as DevBrain
+    participant E as Extensão (VS Code)
+    participant A as Claude Code / Codex
 
-- você cadastra pela extensão **ou pela página Tarefas do painel** (com anexos);
-- esta janela pega a próxima tarefa da fila dos projetos abertos, executa e reporta o progresso, o log e o resultado;
-- o painel mostra tudo ao vivo, deixa cancelar, reordenar e rodar de novo, e avisa no sino quando termina;
-- duas máquinas nunca pegam a mesma tarefa, e tarefas da mesma branch não rodam ao mesmo tempo.
+    U->>D: cadastra a tarefa (com anexos)
+    E->>D: pega a próxima da fila (atômico)
+    D-->>E: tarefa
+    opt Planejar antes
+        E->>A: planeja (modelo forte, só leitura)
+    end
+    E->>A: executa (modelo barato) na branch
+    loop a cada 10 s
+        E->>D: sinal de vida + log
+    end
+    E->>D: resultado, resumo e sessão
+    D-->>U: 🔔 sino do painel
+    E-->>U: 🔔 notificação do VS Code
+    U->>D: "agora adicione testes"
+    E->>A: retoma a mesma sessão
+```
 
-**Conectar:** rode `Agent Tasks: Conectar ao DevBrain`. A URL e a chave de acesso são preenchidas a partir do MCP do
-DevBrain já configurado no Claude Code (`~/.claude.json`). Também dá para colar a chave gerada em `/mcp` no painel. A
-chave fica no cofre de segredos do VS Code.
+E os estados pelos quais uma tarefa passa:
 
-**Projeto:** a extensão descobre o projeto pelo `AGENTS.md` (ou `CLAUDE.md`) do repositório, no trecho
-`Projeto no DevBrain: \`slug\`` que o próprio DevBrain gera. Sem ele, use `Agent Tasks: Associar repositório a um projeto do DevBrain`.
+```mermaid
+stateDiagram-v2
+    [*] --> Pendente: cadastrar
+    Pendente --> Ativa: a extensão pega
+    Ativa --> Concluída: sucesso
+    Ativa --> Falha: erro da CLI
+    Pendente --> Cancelada: cancelar
+    Ativa --> Cancelada: interromper
+    Concluída --> Pendente: continuar a conversa
+    Falha --> Pendente: rodar de novo
+    Cancelada --> Pendente: rodar de novo
+```
 
-Sem DevBrain configurado, a fila funciona só localmente, como antes.
+## 🚀 Em 3 passos
 
-## Concluídas, filtros e conversa
+**1. Instale a extensão.** Gere o pacote e instale:
 
-Nada é apagado sozinho: as tarefas concluídas ficam na lista, com o chat acessível (clique no card ou no ícone de
-conversa). Os filtros **Pendentes**, **Ativas** e **Concluídas** (inclui falhas e canceladas) só escondem o resto;
-clicar no filtro ativo mostra tudo de novo. No chat, **Enter envia** e **Shift+Enter** quebra a linha.
+```bash
+npm install && npm run package
+code --install-extension agent-tasks.vsix
+```
 
-## Testar a branch no seu checkout e liberar espaço
+Depois rode **Developer: Reload Window**. Você precisa do `git` e do `claude` (Claude Code) e/ou do `codex`
+(Codex CLI) instalados e autenticados.
 
-Cada tarefa roda numa cópia isolada (worktree), que pode ocupar bastante espaço (`node_modules` etc.). Nos cards e no
-chat de uma tarefa terminada nesta máquina:
+**2. Cadastre uma tarefa.** Abra o ícone **Agent Tasks** na barra lateral, clique em **Nova tarefa**, descreva o que
+precisa ser feito e escolha o agente e a branch.
 
-- **Trazer a branch para o meu checkout**: abre a branch da tarefa no repositório original (em cada repositório, no
-  caso de pasta pai) para você testar. Como uma branch não pode estar aberta em dois lugares, a cópia da tarefa é
-  apagada antes (os commits ficam na branch). O seu checkout precisa estar sem alterações pendentes.
-- **Apagar a cópia e manter só a branch**: remove as pastas da tarefa e deixa a branch e os commits no repositório.
-  Mostra o espaço que vai liberar. Com alterações não commitadas na cópia, pede confirmação antes de descartá-las.
+**3. Deixe o agente trabalhar.** Quando terminar, a notificação traz o resumo e os botões **Abrir conversa**,
+**Ver alterações** e **Ver log**.
 
-Em qualquer um dos casos a conversa continua funcionando: ao enviar uma mensagem, a extensão recria a cópia a partir da
-branch (ou usa o seu checkout, se a branch estiver nele) e retoma a mesma sessão do agente. Só pastas criadas pela
-extensão são apagadas; worktrees seus nunca são tocados.
+<div align="center">
+<img src="docs/screenshots/form.png" alt="Formulário de nova tarefa" width="640" />
+</div>
 
-## Interface
+## ✨ Recursos
 
-A lista lateral e o formulário usam o mesmo visual do DevBrain: tokens do shadcn/ui (neutral), fonte Geist e ícones lucide. O tema claro ou escuro acompanha o tema do VS Code.
+<table>
+<tr>
+<td width="50%" valign="top">
 
-## Ações na lista
+### 📋 Fila de tarefas
+Pendentes, ativas e concluídas, com **filtros**, reordenação (subir/descer), pausa da fila e cancelamento. Por padrão
+roda uma tarefa por vez (`agentTasks.maxParallel`); tarefas na mesma branch nunca rodam juntas.
 
-As ações aparecem ao passar o mouse sobre cada card. Clicar no card abre a conversa da tarefa.
+</td>
+<td width="50%" valign="top">
+
+### 🌿 Branch e worktree isolado
+Escolha uma **branch nova** (com nome opcional e base à sua escolha) ou uma **existente**, local ou remota. A tarefa roda
+num worktree separado, então o seu checkout não é tocado.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🧠 Um modelo para planejar, outro para executar
+Use um modelo forte para planejar e um barato para executar, do mesmo fornecedor. Marque **Planejar antes de executar**
+e o plano é gerado (só leitura) e entregue ao modelo de execução.
+
+</td>
+<td valign="top">
+
+### ✨ Refinar com IA
+Reescreve as instruções antes de criar a tarefa, lendo o código do repositório, com objetivo, passos e critérios de
+pronto. Você revisa, edita e pode **desfazer**.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 💬 Conversa que continua
+Abra o chat de qualquer tarefa e envie ajustes. A extensão **retoma a mesma sessão** do agente, na mesma branch, com o
+contexto salvo pela CLI. Dá para trocar de modelo a cada mensagem.
+
+</td>
+<td valign="top">
+
+### 📎 Anexos
+Arraste arquivos, **cole um print com Ctrl+V** ou escolha do computador (até 10 arquivos, 10 MB cada, 25 MB no total).
+O agente lê todos antes de começar.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🗂️ Vários repositórios num projeto
+Abra a **pasta pai** de `front/`, `back/`, `admin/`... e uma tarefa mexe em todos de uma vez, com a mesma branch em cada
+um. Os que o agente não alterar ficam sem branch nova.
+
+</td>
+<td valign="top">
+
+### 🧪 Testar a branch e liberar espaço
+**Traga a branch para o seu checkout** para testar, ou **apague só a cópia** da tarefa e fique apenas com a branch. A
+conversa continua funcionando nos dois casos.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### ✏️ Corrigir tarefa com erro
+Falhou ou foi cancelada? **Edite** título, instruções, agente e modelos sem perder branch, anexos e diagnóstico. Salvar
+não executa; **Rodar de novo** inicia uma sessão nova.
+
+</td>
+<td valign="top">
+
+### 🔔 Notificações
+Aviso no VS Code e no sistema (Linux e macOS) ao terminar ou falhar, com o resumo do agente. Com o DevBrain, também
+chega no sino do painel.
+
+</td>
+</tr>
+</table>
+
+### 💬 A conversa de cada tarefa
+
+Clique em qualquer card (ou no ícone de conversa) para ver o pedido, o plano, as respostas do agente e as suas
+continuações. Enquanto a tarefa roda, a conversa mostra a atividade ao vivo. **Enter envia** e **Shift+Enter** quebra a
+linha.
+
+<div align="center">
+<img src="docs/screenshots/chat.png" alt="Conversa de uma tarefa, com plano, respostas e caixa para continuar" width="640" />
+</div>
+
+A continuação usa o ID da sessão salvo na execução anterior (`claude --resume` ou `codex exec resume`). Por isso:
+
+- ela precisa acontecer **na máquina que executou a tarefa** (no DevBrain, a continuação fica na fila para essa máquina);
+- se a branch foi apagada, o pedido falha com uma mensagem clara em vez de recomeçar do zero;
+- tarefas antigas, sem ID de sessão salvo, não podem ser retomadas: use **Rodar de novo**, que inicia uma conversa nova.
+
+### 🗂️ Filtros
+
+Nada é apagado sozinho. Os filtros só escondem o resto:
+
+| Filtro | Mostra |
+|---|---|
+| **Pendentes** | tarefas na fila |
+| **Ativas** | tarefas em execução |
+| **Concluídas** | tudo que terminou: concluídas, com falha e canceladas (um ponto vermelho avisa quando há falha) |
+
+Clicar no filtro ativo o desmarca e mostra tudo de novo.
+
+### 🧠 Modelos e planejamento
+
+No formulário há dois campos: o **modelo de planejamento** (usado também por **Refinar com IA**) e o **modelo de
+execução**. Aceitam o alias ou o ID que a CLI do agente escolhido reconhece (por exemplo `opus`, `sonnet`, `haiku`);
+vazio usa o padrão da CLI. As sugestões do Codex incluem o modelo do seu `~/.codex/config.toml`.
+
+| Fase | Claude Code | Codex |
+|---|---|---|
+| **Refinar com IA** | modo `dontAsk` (só leitura) | `--sandbox read-only` |
+| **Planejamento** | `--permission-mode plan` | `--sandbox read-only` |
+| **Execução** | `--permission-mode` configurado (padrão `auto`) | `--sandbox` configurado (padrão `workspace-write`) |
+
+Com **Planejar antes de executar**, o plano é gerado e passado ao modelo de execução automaticamente. Não há pausa
+para aprovação entre as duas fases.
+
+### ✏️ Corrigir uma tarefa com erro
+
+Use **Editar tarefa** no card, na conversa ou na notificação de falha. A branch, os anexos e o diagnóstico da tentativa
+anterior são mantidos. Salvar deixa a tarefa parada. Durante uma execução, interrompa e espere o cancelamento terminar
+antes de editar.
+
+Quando uma CLI falha, a conversa mostra o diagnóstico dela e o código de saída, com uma orientação quando a causa é
+reconhecida (autenticação, modelo indisponível ou limite de uso). O log completo continua em **Ver log**.
+
+### 🗂️ Vários repositórios num projeto (pasta pai)
+
+Abra o VS Code na pasta que contém os repositórios (por exemplo `loja/` com `front/`, `back/` e `admin/`). A extensão
+procura repositórios até 2 níveis abaixo e trata a pasta como **um workspace só**:
+
+- a tarefa usa **a mesma branch em todos os repositórios**, e cada um parte da sua própria branch base;
+- o agente roda na pasta pai e enxerga todos os repositórios (arquivos soltos, como o `AGENTS.md`, vão junto);
+- no fim, cada repositório alterado ganha o seu commit, e a branch criada é **removida dos que não foram alterados**;
+- **Ver alterações** mostra o diff separado por repositório.
+
+No DevBrain, a pasta pai corresponde a **um projeto**.
+
+### 📎 Anexos
+
+Os anexos ficam **fora do repositório** (não entram no commit) e são passados ao agente: o Claude Code recebe acesso à
+pasta deles, e o Codex recebe as imagens com `--image`.
+
+### 🧪 Testar a branch no seu checkout e liberar espaço
+
+Cada tarefa roda numa cópia isolada, que pode ocupar bastante espaço (`node_modules` e afins). Nos cards e no chat de
+uma tarefa terminada nesta máquina há duas ações:
+
+| Ação | O que faz |
+|---|---|
+| ⬇️ **Trazer a branch para o meu checkout** | Abre a branch no repositório original (em cada repositório, no caso de pasta pai) para você testar. Como uma branch não pode estar aberta em dois lugares, a cópia da tarefa é apagada antes. Os commits ficam na branch. Seu checkout precisa estar sem alterações pendentes. |
+| 🗑️ **Apagar a cópia e manter só a branch** | Remove as pastas da tarefa e deixa a branch e os commits no repositório. Mostra o espaço que vai liberar. |
+
+Em ambos, se a cópia tiver **alterações não commitadas**, a extensão pergunta antes de descartá-las. Só são apagadas
+pastas **criadas pela extensão**; worktrees seus nunca são tocados.
+
+A conversa continua funcionando depois: ao enviar uma mensagem, a extensão **recria a cópia** a partir da branch (ou usa
+o seu checkout, se a branch estiver nele) e retoma a mesma sessão.
+
+## 🔌 Integração com o DevBrain
+
+O [DevBrain](https://github.com/KaykyOne/guloso-ai) é o hub de contexto dos seus agentes. Com ele conectado, **as
+tarefas ficam guardadas no servidor**:
+
+- você cadastra pela extensão **ou pela página Tarefas do painel**, com anexos;
+- a extensão pega a próxima tarefa da fila dos projetos abertos, executa e reporta progresso, log e resultado;
+- o painel mostra tudo ao vivo, e permite cancelar, reordenar, rodar de novo, editar e continuar a conversa;
+- **duas máquinas nunca pegam a mesma tarefa**, e se o VS Code fechar no meio de uma execução, ela é marcada como falha
+  depois de 2 minutos sem sinal de vida.
+
+### Conectar
+
+1. Rode **Agent Tasks: Conectar ao DevBrain**.
+2. A URL e a chave de acesso já vêm preenchidas a partir do MCP do DevBrain configurado no Claude Code
+   (`~/.claude.json`). Também dá para colar a chave gerada em **/mcp** no painel.
+3. A chave fica guardada no **cofre de segredos do VS Code**, nunca em arquivo.
+
+### Associar a pasta a um projeto
+
+A extensão descobre o projeto sozinha pelo `AGENTS.md` (ou `CLAUDE.md`) da pasta, no trecho que o próprio DevBrain
+gera: ``Projeto no DevBrain: `slug` ``. Numa pasta pai sem o trecho, vale o slug que os repositórios dentro dela
+indicam, se todos concordarem. Quando não houver, use **Agent Tasks: Associar repositório a um projeto do DevBrain**.
+
+> A extensão só executa tarefas dos projetos que estão **abertos** no VS Code. Uma tarefa de outro projeto fica na fila
+> até você abri-lo, em qualquer máquina conectada.
+
+Sem o DevBrain configurado, a fila funciona só localmente, na janela atual.
+
+## 🖱️ Ações em cada tarefa
+
+As ações aparecem ao passar o mouse sobre o card. Clicar no card abre a conversa.
 
 | Status | Ações |
-| --- | --- |
-| Na fila | subir/descer, cancelar, excluir |
-| Executando | ver log (atualiza ao vivo), ver alterações, cancelar |
-| Concluída/Falha | ver alterações, ver log, abrir worktree, rodar de novo, excluir (opcionalmente removendo o worktree) |
+|---|---|
+| **Na fila** | subir/descer, ver log, cancelar, excluir |
+| **Executando** | ver log ao vivo, ver alterações, abrir a pasta, interromper |
+| **Concluída** | conversa, ver alterações, ver log, abrir a pasta, trazer a branch, apagar a cópia, rodar de novo, excluir |
+| **Com falha / cancelada** | as de concluída, mais **editar tarefa** |
 
-## Configurações principais
+Em tarefas do DevBrain há ainda **Abrir no DevBrain**.
+
+## ⌨️ Comandos
+
+Rode pela paleta (`Ctrl+Shift+P`):
+
+| Comando | O que faz |
+|---|---|
+| `Agent Tasks: Nova tarefa` | Abre o formulário de nova tarefa |
+| `Agent Tasks: Pausar fila` / `Retomar fila` | Pausa ou retoma a execução nesta janela |
+| `Agent Tasks: Sincronizar` | Busca agora as tarefas no DevBrain |
+| `Agent Tasks: Limpar concluídas` | Apaga as tarefas concluídas e canceladas (pede confirmação) |
+| `Agent Tasks: Conectar ao DevBrain` | Configura a URL e a chave de acesso |
+| `Agent Tasks: Desconectar do DevBrain` | Volta para a fila local |
+| `Agent Tasks: Associar repositório a um projeto do DevBrain` | Liga a pasta a um projeto |
+
+As ações por tarefa (conversa, diff, log, trazer a branch, apagar a cópia etc.) ficam nos botões do card e do chat.
+
+## 🔧 Configurações
+
+<details>
+<summary><b>Geral</b></summary>
 
 | Configuração | Padrão | Descrição |
-| --- | --- | --- |
-| `agentTasks.devbrain.url` | vazio | URL do DevBrain (vazio: fila local) |
-| `agentTasks.devbrain.pollSeconds` | `5` | Intervalo de sincronização com o DevBrain |
+|---|---|---|
+| `agentTasks.defaultAgent` | `claude` | Agente pré-selecionado no formulário |
+| `agentTasks.maxParallel` | `1` | Quantas tarefas rodam ao mesmo tempo |
+| `agentTasks.promptPreamble` | vazio | Texto adicionado no início de todo prompt (regras do time, idioma...) |
+| `agentTasks.systemNotification` | `true` | Notificação do sistema, além da do VS Code |
+
+</details>
+
+<details>
+<summary><b>Branches e worktrees</b></summary>
+
+| Configuração | Padrão | Descrição |
+|---|---|---|
+| `agentTasks.useWorktree` | `true` | Rodar cada tarefa num worktree separado |
+| `agentTasks.worktreeSetupCommand` | vazio | Comando executado num worktree novo antes do agente (ex.: `npm ci`) |
+| `agentTasks.branchPrefix` | `ai/` | Prefixo das branches criadas automaticamente |
+| `agentTasks.letAgentRenameBranch` | `true` | Pedir à IA um nome descritivo para branches criadas automaticamente |
+| `agentTasks.autoCommit` | `true` | Commitar o que o agente deixar sem commit ao terminar |
+
+</details>
+
+<details>
+<summary><b>Modelos e planejamento</b></summary>
+
+| Configuração | Padrão | Descrição |
+|---|---|---|
+| `agentTasks.planFirst` | `false` | Marcar "Planejar antes de executar" por padrão |
+| `agentTasks.claude.planModel` | `opus` | Modelo do Claude para planejar e refinar |
+| `agentTasks.claude.execModel` | vazio | Modelo do Claude para executar (vazio: padrão da CLI) |
+| `agentTasks.claude.models` | `opus`, `sonnet`, `haiku` | Sugestões do Claude nos formulários |
+| `agentTasks.codex.planModel` | vazio | Modelo do Codex para planejar e refinar |
+| `agentTasks.codex.execModel` | vazio | Modelo do Codex para executar |
+| `agentTasks.codex.models` | `[]` | Sugestões do Codex (o padrão do `~/.codex/config.toml` já entra) |
+
+</details>
+
+<details>
+<summary><b>Claude Code e Codex</b></summary>
+
+| Configuração | Padrão | Descrição |
+|---|---|---|
+| `agentTasks.claude.command` | `claude` | Executável do Claude Code |
+| `agentTasks.claude.permissionMode` | `auto` | `--permission-mode` usado na execução (`auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, `plan`) |
+| `agentTasks.claude.extraArgs` | `[]` | Argumentos extras para o `claude` |
+| `agentTasks.codex.command` | `codex` | Executável do Codex CLI |
+| `agentTasks.codex.sandbox` | `workspace-write` | Sandbox do `codex exec` (`workspace-write`, `read-only`, `danger-full-access`, `bypass`) |
+| `agentTasks.codex.extraArgs` | `[]` | Argumentos extras para o `codex exec` |
+
+</details>
+
+<details>
+<summary><b>DevBrain</b></summary>
+
+| Configuração | Padrão | Descrição |
+|---|---|---|
+| `agentTasks.devbrain.url` | vazio | URL do DevBrain. Vazio: fila local |
+| `agentTasks.devbrain.pollSeconds` | `5` | Intervalo para buscar tarefas novas (mínimo 3) |
 | `agentTasks.runnerName` | hostname | Nome desta máquina no DevBrain |
-| `agentTasks.planFirst` | `false` | Planejar antes de executar por padrão |
-| `agentTasks.claude.planModel` / `claude.execModel` | `opus` / vazio | Modelos para planejar/refinar e executar |
-| `agentTasks.codex.planModel` / `codex.execModel` | vazio | Modelos para planejar/refinar e executar |
-| `agentTasks.claude.models` / `codex.models` | aliases / `[]` | Sugestões editáveis nos formulários |
-| `agentTasks.defaultAgent` | `claude` | Agente pré-selecionado |
-| `agentTasks.maxParallel` | `1` | Tarefas simultâneas |
-| `agentTasks.useWorktree` | `true` | Worktree isolado por tarefa |
-| `agentTasks.worktreeSetupCommand` | vazio | Ex.: `npm ci`, roda antes do agente num worktree novo |
-| `agentTasks.claude.permissionMode` | `auto` | `--permission-mode` do Claude Code |
-| `agentTasks.codex.sandbox` | `workspace-write` | Sandbox do `codex exec` |
-| `agentTasks.claude.extraArgs` / `codex.extraArgs` | `[]` | Ex.: `["--model", "opus"]` |
-| `agentTasks.promptPreamble` | vazio | Texto adicionado no início de todo prompt |
-| `agentTasks.systemNotification` | `true` | Notificação do sistema operacional, além da do VS Code |
 
-Os worktrees ficam no armazenamento global da extensão. Use **Abrir worktree** para abrir um deles numa nova janela.
+</details>
 
-## Requisitos
+> ⚠️ `bypassPermissions` (Claude) e `bypass` (Codex) desligam as proteções das CLIs. Use só em ambiente isolado.
 
-- `git`, mais o `claude` (Claude Code) e/ou o `codex` (Codex CLI) instalados e autenticados.
-- Se o VS Code não enxergar os executáveis no PATH (comum com nvm/fnm), a extensão roda o comando pelo seu shell de login. Também dá para informar o caminho completo em `agentTasks.claude.command` e `agentTasks.codex.command`.
+## 🔒 Segurança
 
-## Desenvolvimento
+- **Nada de push.** A extensão não faz push nem abre PR, e instrui o agente a também não fazer.
+- **Só mexe no que criou.** Cópias de tarefa vivem na pasta de armazenamento da extensão; apagar uma cópia só age sobre
+  pastas dali, nunca sobre worktrees seus.
+- **Confirmação antes de perder trabalho.** Descartar alterações não commitadas e excluir tarefas pedem confirmação.
+- **Chave no cofre.** A chave do DevBrain fica no cofre de segredos do VS Code. As chamadas ao servidor usam a chave de
+  acesso da sua conta.
+- **Permissões das CLIs.** Planejar e refinar rodam em modo de leitura. A execução usa os modos que você configurou, por
+  padrão `auto` (Claude) e `workspace-write` (Codex).
+
+## 🩺 Problemas comuns
+
+<details>
+<summary><b>O VS Code não acha o <code>claude</code> ou o <code>codex</code></b></summary>
+
+Aberto pelo menu do sistema, o VS Code nem sempre herda o `PATH` do terminal (comum com nvm, fnm e asdf). A extensão
+tenta o seu shell de login automaticamente. Se não resolver, informe o caminho completo em `agentTasks.claude.command` e
+`agentTasks.codex.command`.
+
+</details>
+
+<details>
+<summary><b>"A pasta não está associada a um projeto do DevBrain"</b></summary>
+
+Falta o trecho `Projeto no DevBrain: ...` no `AGENTS.md` da pasta. Use **Associar repositório a um projeto do DevBrain**.
+
+</details>
+
+<details>
+<summary><b>"O seu checkout tem alterações não commitadas"</b></summary>
+
+**Trazer a branch** só abre a branch num checkout limpo. Faça commit ou `git stash` e tente de novo.
+
+</details>
+
+<details>
+<summary><b>"A branch já está aberta em ..."</b></summary>
+
+Uma branch não pode estar aberta em dois worktrees. Troque de branch nesse repositório, ou use outro nome para a tarefa.
+
+</details>
+
+<details>
+<summary><b>Não consigo continuar a conversa</b></summary>
+
+A continuação precisa da sessão do agente na máquina que executou. Sem sessão salva, ou com a branch apagada, use
+**Rodar de novo**, que inicia uma conversa nova.
+
+</details>
+
+<details>
+<summary><b>A tarefa falhou com "limite de uso" ou "modelo indisponível"</b></summary>
+
+O diagnóstico da CLI aparece na conversa. Confira a conta, ou use **Editar tarefa** para escolher um modelo disponível.
+Depois, **Rodar de novo**.
+
+</details>
+
+<details>
+<summary><b>A tarefa ficou "falha: o executor parou de responder"</b></summary>
+
+No modo DevBrain, o VS Code que executava a tarefa foi fechado (ou a máquina desligou) no meio da execução. Abra o
+projeto de novo e use **Rodar de novo**.
+
+</details>
+
+## 🛠️ Desenvolvimento
 
 ```bash
 npm install
-npm run compile
-npm test          # CLIs simuladas, sem chamadas pagas
+npm run compile   # compila para out/
+npm test          # 24 testes, com CLIs simuladas e git de verdade: sem chamadas pagas
 npm run package   # gera agent-tasks.vsix
 code --install-extension agent-tasks.vsix
 ```
+
+```
+src/
+├── extension.ts        ativação, comandos e troca entre fila local e DevBrain
+├── queue.ts            fila local (guardada no workspace)
+├── remoteQueue.ts      fila no DevBrain: claim, sinal de vida, progresso e resultado
+├── devbrain.ts         cliente HTTP do DevBrain
+├── runner.ts           executa uma tarefa: branch, worktree, planejamento, agente, commit e sessão
+├── worktree.ts         trazer a branch para o checkout e apagar a cópia (sem depender do VS Code)
+├── workspace.ts        detecta repositórios numa pasta pai
+├── projects.ts         associa a pasta a um projeto do DevBrain
+├── refine.ts           "Refinar com IA"
+├── chatPanel.ts        conversa da tarefa
+├── newTaskPanel.ts     formulário de nova tarefa
+├── editTaskPanel.ts    edição de tarefa com erro
+├── sidebarView.ts      lista lateral com filtros
+├── notify.ts           notificações
+└── git.ts              helpers de git
+media/                  CSS (tokens do shadcn/ui), fonte Geist e ícones
+test/                   testes com agentes simulados
+```
+
+A interface usa os mesmos tokens do DevBrain (shadcn/ui, neutral), a fonte Geist e ícones lucide, e acompanha o tema
+claro ou escuro do VS Code.
+
+<br/>
+
+<div align="center">
+<sub>Feito para uso com o <b>DevBrain</b> · licença MIT</sub>
+</div>
