@@ -48,3 +48,29 @@ test('formulário preserva modelos por agente e impede envio durante refinamento
  assert.equal(elements.get('submitBtn').disabled, true);
  assert.equal(messages.filter(m => m.type === 'submit').length, 0);
 });
+
+test('formulário: "A IA cria" envia branchMode ai sem exigir nome', () => {
+ const elements = new Map(), messages = [];
+ function element() { return { value: '', innerHTML: '', hidden: false, options: [], classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, removeAttribute() {}, addEventListener() {}, appendChild() {}, focus() {} }; }
+ const document = { getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); }, querySelectorAll: () => [], addEventListener() {}, createElement: element };
+ const context = vm.createContext({ document, window: { addEventListener() {} }, acquireVsCodeApi: () => ({ postMessage: msg => messages.push(msg) }), console });
+ vm.runInContext(script(formHtml()), context);
+ assert.equal(vm.runInContext('mode', context), 'ai'); // padrão: a IA cria a branch
+ elements.get('title').value = 'Titulo'; elements.get('prompt').value = 'Instruções';
+ vm.runInContext("repos = [{ root: '/r', repos: [], coverage: {}, local: [], remote: [] }]; setMode('ai'); submit(false)", context);
+ const msg = messages.find(m => m.type === 'submit');
+ assert.equal(msg.branchMode, 'ai');
+ assert.equal(msg.newBranch, '');
+ assert.equal(elements.get('nameField').hidden, true); // o campo de nome só existe no modo manual
+ vm.runInContext("setMode('new')", context);
+ assert.equal(elements.get('nameField').hidden, false);
+ vm.runInContext("setMode('existing')", context);
+ assert.equal(elements.get('newBox').hidden, true);
+});
+
+test('lista lateral: ações sempre abertas, com botão para recolher, sem regra de hover', () => {
+ const html = QueueViewProvider.prototype.html.call({ extUri: uri }, webview);
+ assert.equal(html.includes(':not(:hover)'), false); // era o que fazia o card abrir e fechar sozinho
+ assert.ok(html.includes('data-more'));
+ assert.ok(html.includes('.task.compact .actions'));
+});

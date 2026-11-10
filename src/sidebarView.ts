@@ -88,7 +88,7 @@ export class QueueViewProvider implements vscode.WebviewViewProvider {
       title: t.title,
       agent: AGENT_LABEL[t.agent],
       agentId: t.agent,
-      branch: t.branch ?? t.requestedBranch ?? (t.branchMode === 'new' ? 'nova (IA escolhe)' : '—'),
+      branch: t.branch ?? t.requestedBranch ?? (t.branchMode === 'new' ? 'a IA cria' : '—'),
       repo: multiRepo ? t.projectName ?? path.basename(t.repoRoot) : '',
       local: this.queue.isLocal(t),
       remote: !!t.remote,
@@ -187,7 +187,11 @@ const CSS = /* css */ `
   .actions .btn { color: var(--muted-foreground); }
   .actions .btn:hover { color: var(--foreground); }
   .actions .btn.danger:hover { color: var(--destructive); background: color-mix(in oklch, var(--destructive) 10%, transparent); }
-  .task:not(:hover):not(:focus-within):not(.running) .actions { opacity: 0; height: 0; margin-bottom: -8px; overflow: hidden; }
+  /* As ações ficam sempre abertas; o botão de cada card recolhe/expande (sem depender do hover, que fazia o card piscar). */
+  .task .more { margin: -2px -4px 0 0; color: var(--muted-foreground); }
+  .task .more .icon { transition: transform .15s; }
+  .task.compact .actions { display: none; }
+  .task.compact .more .icon { transform: rotate(-90deg); }
 
   .conn { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-foreground); padding: 0 2px; min-width: 0; }
   .conn .dot { width: 7px; height: 7px; border-radius: 999px; background: var(--success); flex-shrink: 0; box-shadow: 0 0 0 3px color-mix(in oklch, var(--success) 20%, transparent); }
@@ -211,6 +215,8 @@ const SCRIPT = /* js */ `
   let state = { tasks: [], paused: false };
   const saved = vscode.getState() || {};
   const collapsed = new Set(saved.collapsed ?? []);
+  // Cards com as ações recolhidas (por padrão todas ficam abertas).
+  const compact = new Set(saved.compact ?? []);
   // Filtro: 'queued' (pendentes), 'running' (ativas), 'finished' (concluídas, falhas e canceladas) ou null (tudo).
   let filter = saved.filter ?? null;
   const FILTERS = [
@@ -218,7 +224,7 @@ const SCRIPT = /* js */ `
     ['running', 'Ativas', ['running'], 'Tarefas em execução'],
     ['finished', 'Concluídas', ['done', 'failed', 'cancelled'], 'Tarefas que já terminaram (inclui falhas e canceladas)'],
   ];
-  const saveState = () => vscode.setState({ collapsed: [...collapsed], filter });
+  const saveState = () => vscode.setState({ collapsed: [...collapsed], compact: [...compact], filter });
   const SECTIONS = [
     ['running', 'Executando'], ['queued', 'Na fila'], ['failed', 'Com falha'], ['done', 'Concluídas'], ['cancelled', 'Canceladas'],
   ];
@@ -294,9 +300,11 @@ const SCRIPT = /* js */ `
       ? '<div class="snippet err">' + esc(t.error) + '</div>'
       : t.summary ? '<div class="snippet">' + esc(t.summary) + '</div>' : '';
     const tip = 'Clique para abrir a conversa';
-    return '<div class="task ' + t.status + '" tabindex="0" data-id="' + t.id + '" data-local="' + (t.local ? '1' : '0') + '" title="' + tip + '">' +
+    const isCompact = compact.has(t.id);
+    return '<div class="task ' + t.status + (isCompact ? ' compact' : '') + '" tabindex="0" data-id="' + t.id + '" data-local="' + (t.local ? '1' : '0') + '" title="' + tip + '">' +
       '<div class="task-top">' + lead + '<div class="task-title">' + esc(t.title) + '</div>' +
-      '<span class="time" data-time="' + t.id + '">' + timeText(t) + '</span></div>' +
+      '<span class="time" data-time="' + t.id + '">' + timeText(t) + '</span>' +
+      '<button class="btn ghost icon-btn xs more" data-more="' + t.id + '" aria-expanded="' + !isCompact + '" title="Mostrar ou ocultar as ações" aria-label="Mostrar ou ocultar as ações">' + icon('chevronDown', 'sm') + '</button></div>' +
       '<div class="meta">' +
         '<span class="badge secondary">' + icon(t.agentId === 'codex' ? 'terminal' : 'sparkles', 'xs') + '<span>' + esc(t.agent) + '</span></span>' +
         '<span class="badge outline branch">' + icon('branch', 'xs') + '<span>' + esc(t.branch) + '</span></span>' +
@@ -401,6 +409,18 @@ const SCRIPT = /* js */ `
       e.stopPropagation();
       const task = btn.closest('.task');
       cmd(btn.dataset.cmd, task ? task.dataset.id : undefined);
+      return;
+    }
+    const more = e.target.closest('[data-more]');
+    if (more) {
+      e.stopPropagation();
+      const id = more.dataset.more;
+      const card = more.closest('.task');
+      const nowCompact = !compact.has(id);
+      nowCompact ? compact.add(id) : compact.delete(id);
+      card.classList.toggle('compact', nowCompact);
+      more.setAttribute('aria-expanded', String(!nowCompact));
+      saveState();
       return;
     }
     const chip = e.target.closest('[data-filter]');
