@@ -88,6 +88,7 @@ sequenceDiagram
     loop a cada 10 s
         E->>D: sinal de vida + log
     end
+    E->>E: traz a branch para o seu checkout
     E->>D: resultado, resumo e sessão
     D-->>U: 🔔 sino do painel
     E-->>U: 🔔 notificação do VS Code
@@ -145,9 +146,9 @@ roda uma tarefa por vez (`agentTasks.maxParallel`); tarefas na mesma branch nunc
 </td>
 <td width="50%" valign="top">
 
-### 🌿 Branch e worktree isolado
-Escolha uma **branch nova** (com nome opcional e base à sua escolha) ou uma **existente**, local ou remota. A tarefa roda
-num worktree separado, então o seu checkout não é tocado.
+### 🌿 Branch: a IA cria, ou você escolhe
+Deixe **a IA criar a branch** (seguindo as skills do seu projeto), defina um **nome manual** ou use uma **existente**,
+local ou remota. A tarefa roda numa cópia isolada (worktree), então o seu checkout não é tocado enquanto ela trabalha.
 
 </td>
 </tr>
@@ -193,9 +194,9 @@ um. Os que o agente não alterar ficam sem branch nova.
 </td>
 <td valign="top">
 
-### 🧪 Testar a branch e liberar espaço
-**Traga a branch para o seu checkout** para testar, ou **apague só a cópia** da tarefa e fique apenas com a branch. A
-conversa continua funcionando nos dois casos.
+### 🔄 Sempre sincronizado com o seu checkout
+Ao fim de **cada rodada**, a branch é trazida para o seu checkout, pronta para testar. Também dá para **apagar só a
+cópia** da tarefa e ficar apenas com a branch. A conversa continua funcionando.
 
 </td>
 </tr>
@@ -232,6 +233,42 @@ A continuação usa o ID da sessão salvo na execução anterior (`claude --resu
 - ela precisa acontecer **na máquina que executou a tarefa** (no DevBrain, a continuação fica na fila para essa máquina);
 - se a branch foi apagada, o pedido falha com uma mensagem clara em vez de recomeçar do zero;
 - tarefas antigas, sem ID de sessão salvo, não podem ser retomadas: use **Rodar de novo**, que inicia uma conversa nova.
+
+### 🌿 Quem cria a branch
+
+No formulário, em **Branch**, há três opções:
+
+| Opção | O que acontece |
+|---|---|
+| **A IA cria** (padrão) | A tarefa começa numa cópia isolada **sem branch**, a partir da base escolhida (**A partir de**). O prompt manda o agente criar a branch **antes de editar**, seguindo as convenções e as skills do projeto (por exemplo, a skill do MCP do DevBrain). Ao fim, a extensão descobre a branch que ele criou. |
+| **Nome manual** | A extensão cria a branch com o nome que você digitou, a partir da base escolhida. |
+| **Existente** | Usa uma branch que já existe, local ou remota (a remota é trazida como branch local). |
+
+Na opção **A IA cria**, a extensão não inventa nenhum nome provisório nem renomeia depois. Se o agente **não criar** branch
+e houver alterações, ela cria uma (`ai/<título>`, ajustável em `agentTasks.branchPrefix`) para o trabalho não se perder
+quando a cópia for apagada. Sem alterações, nada é criado.
+
+> Sem o DevBrain, a IA só cria a branch como você quiser se o projeto tiver a skill ou a convenção nas instruções
+> (`AGENTS.md`, `CLAUDE.md` ou o MCP). O prompt só pede que ela siga o que o projeto definir.
+
+### 🔄 Sincronização com o seu checkout
+
+Por padrão (`agentTasks.syncToLocal`), ao fim de **cada rodada** da IA, a branch da tarefa é trazida para o checkout do
+seu repositório original. Assim você testa sem passos manuais, e **cada resposta nova** da conversa também chega até lá:
+
+1. a extensão apaga a cópia da tarefa (uma branch não pode estar aberta em dois lugares; os commits ficam na branch);
+2. abre a branch no seu checkout;
+3. as próximas rodadas da conversa passam a rodar **no seu checkout**, então já nascem sincronizadas.
+
+Cuidados que ela toma:
+
+- **Só age se o seu checkout estiver sem alterações.** Com alterações pendentes, a extensão **não mexe em nada**, mantém a
+  cópia com o trabalho e avisa na notificação e no log.
+- **Só quando algo mudou nesta rodada.** Uma resposta que não altera nada não troca a sua branch.
+- Em pasta pai, faz o mesmo em cada repositório alterado.
+
+Prefere ficar na sua branch e trazer manualmente? Desligue `agentTasks.syncToLocal`. Depois use **Trazer a branch para o meu
+checkout** quando quiser.
 
 ### 🗂️ Filtros
 
@@ -274,9 +311,9 @@ reconhecida (autenticação, modelo indisponível ou limite de uso). O log compl
 Abra o VS Code na pasta que contém os repositórios (por exemplo `loja/` com `front/`, `back/` e `admin/`). A extensão
 procura repositórios até 2 níveis abaixo e trata a pasta como **um workspace só**:
 
-- a tarefa usa **a mesma branch em todos os repositórios**, e cada um parte da sua própria branch base;
+- cada repositório parte da sua própria branch base. Com **A IA cria**, o prompt pede o **mesmo nome** em todos os que ela alterar; com **Nome manual** ou **Existente**, a mesma branch vale para todos;
 - o agente roda na pasta pai e enxerga todos os repositórios (arquivos soltos, como o `AGENTS.md`, vão junto);
-- no fim, cada repositório alterado ganha o seu commit, e a branch criada é **removida dos que não foram alterados**;
+- no fim, cada repositório alterado ganha o seu commit, e os que **não foram alterados** ficam sem branch nova e sem cópia;
 - **Ver alterações** mostra o diff separado por repositório.
 
 No DevBrain, a pasta pai corresponde a **um projeto**.
@@ -286,10 +323,11 @@ No DevBrain, a pasta pai corresponde a **um projeto**.
 Os anexos ficam **fora do repositório** (não entram no commit) e são passados ao agente: o Claude Code recebe acesso à
 pasta deles, e o Codex recebe as imagens com `--image`.
 
-### 🧪 Testar a branch no seu checkout e liberar espaço
+### 🧪 Trazer a branch e liberar espaço, manualmente
 
-Cada tarefa roda numa cópia isolada, que pode ocupar bastante espaço (`node_modules` e afins). Nos cards e no chat de
-uma tarefa terminada nesta máquina há duas ações:
+Com a [sincronização](#-sincronização-com-o-seu-checkout) ligada isso acontece sozinho. Se você a desligou, ou quer só
+liberar espaço (a cópia de cada tarefa pode ser grande: `node_modules` e afins), há duas ações nos cards e no chat de uma
+tarefa terminada nesta máquina:
 
 | Ação | O que faz |
 |---|---|
@@ -333,7 +371,8 @@ Sem o DevBrain configurado, a fila funciona só localmente, na janela atual.
 
 ## 🖱️ Ações em cada tarefa
 
-As ações aparecem ao passar o mouse sobre o card. Clicar no card abre a conversa.
+As ações ficam sempre visíveis no card; o botão **⌄** no canto de cada card as recolhe ou expande (a escolha é lembrada).
+Clicar no card abre a conversa.
 
 | Status | Ações |
 |---|---|
@@ -381,8 +420,8 @@ As ações por tarefa (conversa, diff, log, trazer a branch, apagar a cópia etc
 |---|---|---|
 | `agentTasks.useWorktree` | `true` | Rodar cada tarefa num worktree separado |
 | `agentTasks.worktreeSetupCommand` | vazio | Comando executado num worktree novo antes do agente (ex.: `npm ci`) |
-| `agentTasks.branchPrefix` | `ai/` | Prefixo das branches criadas automaticamente |
-| `agentTasks.letAgentRenameBranch` | `true` | Pedir à IA um nome descritivo para branches criadas automaticamente |
+| `agentTasks.syncToLocal` | `true` | Trazer a branch para o seu checkout ao fim de cada rodada (só com o checkout limpo) |
+| `agentTasks.branchPrefix` | `ai/` | Prefixo da branch que a extensão cria só quando a IA não criou nenhuma e houve alterações |
 | `agentTasks.autoCommit` | `true` | Commitar o que o agente deixar sem commit ao terminar |
 
 </details>
@@ -466,6 +505,22 @@ Falta o trecho `Projeto no DevBrain: ...` no `AGENTS.md` da pasta. Use **Associa
 </details>
 
 <details>
+<summary><b>A extensão trocou a branch do meu checkout</b></summary>
+
+É a [sincronização](#-sincronização-com-o-seu-checkout): ao fim de cada rodada ela abre a branch da tarefa no seu
+checkout (só se ele estiver sem alterações). Para desligar, ponha `agentTasks.syncToLocal` como `false`.
+
+</details>
+
+<details>
+<summary><b>"Não sincronizei com o seu checkout: ... alterações não commitadas"</b></summary>
+
+O seu checkout tinha alterações, então a extensão não mexeu nele. O trabalho está seguro na cópia da tarefa. Faça commit
+ou `git stash` e use **Trazer a branch para o meu checkout**.
+
+</details>
+
+<details>
 <summary><b>"A branch já está aberta em ..."</b></summary>
 
 Uma branch não pode estar aberta em dois worktrees. Troque de branch nesse repositório, ou use outro nome para a tarefa.
@@ -501,7 +556,7 @@ projeto de novo e use **Rodar de novo**.
 ```bash
 npm install
 npm run compile   # compila para out/
-npm test          # 24 testes, com CLIs simuladas e git de verdade: sem chamadas pagas
+npm test          # 33 testes, com CLIs simuladas e git de verdade: sem chamadas pagas
 npm run package   # gera agent-tasks.vsix
 code --install-extension agent-tasks.vsix
 ```
