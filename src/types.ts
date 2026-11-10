@@ -23,6 +23,8 @@ export interface RepoState {
   rel: string;
   /** Repositório original (onde ficam as branches). */
   root: string;
+  /** Branch deste repositório (pode diferir entre repositórios quando a IA as cria). */
+  branch?: string;
   /** Onde o agente vê este repositório (worktree da tarefa ou o próprio checkout). */
   dir: string;
   /** dir é um worktree criado pela tarefa. */
@@ -70,7 +72,6 @@ export interface Task {
   branch?: string;
   createBranch?: boolean;
   baseRef?: string;
-  autoNamedBranch?: boolean;
 
   useWorktree: boolean;
   status: TaskStatus;
@@ -109,6 +110,9 @@ export interface Task {
   /** Continuação pendente: a próxima execução retoma a sessão com esta mensagem. */
   followUp?: { content: string; model?: string };
 
+  /** Resultado da sincronização com o checkout local na última rodada (aviso para o usuário). */
+  syncNote?: string;
+
   /** Tarefa do DevBrain. */
   remote?: boolean;
   /** Máquina que executa/executou (tarefas remotas). */
@@ -140,7 +144,8 @@ export interface RunnerSettings {
   worktreeRoot: string;
   setupCommand: string;
   autoCommit: boolean;
-  letAgentRenameBranch: boolean;
+  /** Ao fim de cada rodada, traz a branch para o checkout original (se estiver limpo). */
+  syncToLocal: boolean;
   promptPreamble: string;
   branchPrefix: string;
 }

@@ -30,8 +30,9 @@ export async function notifyFinished(task: Task): Promise<void> {
   const head = ok ? `✅ ${who} concluiu "${task.title}"` : `❌ "${task.title}" falhou (${who})`;
   const detail = ok ? oneLine(task.summary, 180) : oneLine(task.error, 180);
 
-  const branch = task.branch ?? task.requestedBranch ?? 'nova branch';
-  systemNotify(head, `${branch}${detail ? ' — ' + detail : ''}`, ok);
+  const branch = task.branch ?? task.requestedBranch ?? 'sem branch';
+  const sync = ok && task.syncNote ? ` ${task.syncNote}` : '';
+  systemNotify(head, `${branch}${detail ? ' — ' + detail : ''}${sync}`, ok);
 
   const actions = ['Abrir conversa', 'Ver alterações', 'Ver log'];
   if (task.worktreePath) {
@@ -39,7 +40,7 @@ export async function notifyFinished(task: Task): Promise<void> {
   }
   // As notificações do VS Code mostram no máximo 3 botões.
   actions.splice(3);
-  const msg = `${head} na branch ${branch}.${detail ? ' ' + detail : ''}`;
+  const msg = `${head} na branch ${branch}.${detail ? ' ' + detail : ''}${sync}`;
   const pick = ok
     ? await vscode.window.showInformationMessage(msg, ...actions)
     : await vscode.window.showErrorMessage(msg, 'Abrir conversa', 'Editar tarefa', 'Ver log');

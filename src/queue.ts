@@ -175,7 +175,6 @@ export class LocalTaskQueue implements TaskQueueApi {
       exitCode: undefined,
       finishedAt: undefined,
       startedAt: undefined,
-      autoNamedBranch: false,
       // Rodar de novo começa uma conversa nova.
       sessionId: undefined,
       hasSession: false,
@@ -307,6 +306,7 @@ export class LocalTaskQueue implements TaskQueueApi {
       task.status = result.cancelled ? 'cancelled' : result.ok ? 'done' : 'failed';
       task.error = result.cancelled ? 'Cancelada' : result.error;
       task.sessionId = result.sessionId ?? task.sessionId;
+      task.syncNote = result.syncNote;
       task.hasSession = !!task.sessionId;
       const turnModel = task.followUp ? task.followUp.model || task.execModel : task.execModel;
       const messages = [...(task.messages ?? [])];

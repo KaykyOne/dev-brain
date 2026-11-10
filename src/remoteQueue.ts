@@ -364,6 +364,7 @@ export class RemoteTaskQueue implements TaskQueueApi {
     task.status = result.cancelled ? 'cancelled' : result.ok ? 'done' : 'failed';
     task.error = result.cancelled ? 'Cancelada' : result.error;
     task.sessionId = result.sessionId ?? task.sessionId;
+    task.syncNote = result.syncNote;
     task.followUp = undefined;
     this.saveMeta(task);
 

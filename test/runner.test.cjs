@@ -39,7 +39,15 @@ process.stdin.on('end', () => {
  const refine = args.includes('json') || (!args.includes('--json') && !claude);
  const resume = args.includes('--resume') || args.includes('resume');
  const text = refine ? 'Instruções refinadas' : plan ? 'Plano completo para implementar' : resume ? 'Lembrei do contexto e continuei' : 'Primeira execução concluída';
- if (!plan && !refine) fs.writeFileSync('result.txt', resume ? 'second' : 'first');
+ // Marcadores de teste no prompt: o agente falso cria branch como faria a skill do projeto.
+ const mark = (re) => (re.exec(prompt) || []);
+ if (!plan && !refine && !resume) {
+   const git = (cwd, ...a) => require('node:child_process').execFileSync('git', a, { cwd });
+   const b = mark(/@@branch (\\S+)/); if (b[1]) git(process.cwd(), 'switch', '-c', b[1]);
+   const i = mark(/@@in (\\S+) (\\S+)/); if (i[1]) { git(path.resolve(i[1]), 'switch', '-c', i[2]); fs.writeFileSync(path.join(i[1], 'touched.txt'), 'x'); }
+ }
+ const inRepo = mark(/@@in (\\S+) /)[1];
+ if (!plan && !refine && !inRepo && !/@@noop/.test(prompt)) fs.writeFileSync('result.txt', resume ? 'second' : 'first');
  const session = plan ? '11111111-1111-1111-1111-111111111111' : '22222222-2222-2222-2222-222222222222';
  const out = args.indexOf('-o'); if (out >= 0) fs.writeFileSync(args[out + 1], text);
  if (claude && refine) { console.log(JSON.stringify({ result: text })); return; }
@@ -266,4 +274,108 @@ test('pasta pai com vários repositórios: trazer para o local abre a branch em 
  assert.equal(fs.existsSync(taskDir), false); // inclusive os arquivos soltos copiados
  assert.equal(result.patch.cwd, workspace);
  assert.ok(result.patch.repoStates.every(s => !s.worktree && s.dir === s.root));
+});
+
+// ---------- A IA cria a branch ----------
+
+const aiMode = f => { f.task.branchMode = 'new'; f.task.requestedBranch = undefined; f.task.baseBranch = f.git('branch', '--show-current'); };
+
+test('a IA cria a branch: a cópia nasce sem branch e a extensão descobre o nome, sem inventar um provisório', async t => {
+ const f = fixture(t); aiMode(f); f.task.prompt = 'Faça a tarefa @@branch feat/ia-criou';
+ const result = await f.run();
+ assert.equal(result.ok, true, result.error);
+ assert.equal(f.task.branch, 'feat/ia-criou');
+ assert.equal(f.task.repoStates[0].branch, 'feat/ia-criou');
+ assert.equal(f.git('show', 'feat/ia-criou:result.txt'), 'first');
+ assert.equal(f.git('branch', '--list', 'ai/*'), ''); // nenhuma branch provisória
+ const exec = f.calls().at(-1);
+ assert.match(exec.prompt, /Crie a branch deste trabalho ANTES de editar/);
+ assert.doesNotMatch(exec.prompt, /BRANCH:/); // sem o antigo "renomeio depois"
+ assert.ok(exec.cwd.startsWith(f.settings.worktreeRoot)); // roda na cópia isolada
+ assert.equal(f.git('branch', '--show-current'), f.task.baseBranch); // checkout intocado
+});
+
+test('a IA não criou branch mas alterou arquivos: a extensão cria uma para o trabalho não se perder', async t => {
+ const f = fixture(t); aiMode(f);
+ const result = await f.run();
+ assert.equal(result.ok, true, result.error);
+ assert.equal(f.task.branch, 'ai/test');
+ assert.equal(f.git('show', 'ai/test:result.txt'), 'first');
+});
+
+test('a IA cria a branch em um dos repositórios da pasta pai: o outro, sem alterações, fica sem cópia e sem branch', async t => {
+ const f = fixture(t), workspace = path.join(f.root, 'workspace'); fs.mkdirSync(workspace);
+ fs.renameSync(f.repo, path.join(workspace, 'one'));
+ execFileSync('git', ['clone', '-q', path.join(workspace, 'one'), path.join(workspace, 'two')]);
+ f.task.repoRoot = workspace; f.task.branchMode = 'new'; f.task.requestedBranch = undefined; f.task.baseBranch = '';
+ f.task.prompt = 'Altere só o one @@in one feat/multi';
+ const result = await f.run();
+ assert.equal(result.ok, true, result.error);
+ assert.equal(f.task.branch, 'feat/multi');
+ const one = f.task.repoStates.find(s => s.rel === 'one'), two = f.task.repoStates.find(s => s.rel === 'two');
+ assert.equal(one.branch, 'feat/multi'); assert.equal(one.touched, true);
+ assert.equal(two.dropped, true);
+ const branches = rel => execFileSync('git', ['branch', '--format=%(refname:short)'], { cwd: path.join(workspace, rel), encoding: 'utf8' }).trim().split('\n');
+ assert.ok(branches('one').includes('feat/multi'));
+ assert.equal(branches('two').includes('feat/multi'), false);
+ assert.equal(fs.existsSync(path.join(f.task.cwd, 'two')), false);
+ assert.equal(execFileSync('git', ['show', 'feat/multi:touched.txt'], { cwd: path.join(workspace, 'one'), encoding: 'utf8' }), 'x');
+});
+
+// ---------- sincronização com o checkout local ----------
+
+test('ao fim de cada rodada traz a branch para o checkout, e a próxima rodada já roda lá', async t => {
+ const f = fixture(t); f.settings.syncToLocal = true;
+ const base = f.git('branch', '--show-current');
+ const first = await f.run();
+ assert.equal(first.ok, true, first.error);
+ assert.match(first.syncNote, /trazida para o seu checkout/);
+ assert.equal(f.git('branch', '--show-current'), 'ai/test');
+ assert.equal(fs.readFileSync(path.join(f.repo, 'result.txt'), 'utf8'), 'first');
+ assert.equal(f.task.cwd, f.repo); assert.equal(f.task.worktreePath, undefined);
+ assert.notEqual(base, 'ai/test');
+
+ f.task.followUp = { content: 'continue' };
+ const second = await f.run();
+ assert.equal(second.ok, true, second.error);
+ assert.equal(second.syncNote, undefined); // já estava sincronizado
+ assert.equal(f.calls().at(-1).cwd, f.repo);
+ assert.equal(fs.readFileSync(path.join(f.repo, 'result.txt'), 'utf8'), 'second');
+ assert.equal(f.git('status', '--porcelain'), ''); // a rodada foi commitada na branch
+ assert.equal(f.git('branch', '--show-current'), 'ai/test');
+});
+
+test('a branch criada pela IA também é trazida para o checkout', async t => {
+ const f = fixture(t); aiMode(f); f.settings.syncToLocal = true; f.task.prompt = 'Faça @@branch feat/ia-sync';
+ const result = await f.run();
+ assert.equal(result.ok, true, result.error);
+ assert.equal(f.git('branch', '--show-current'), 'feat/ia-sync');
+ assert.equal(fs.readFileSync(path.join(f.repo, 'result.txt'), 'utf8'), 'first');
+});
+
+test('checkout com alterações pendentes: não sincroniza, avisa e mantém a cópia', async t => {
+ const f = fixture(t); f.settings.syncToLocal = true;
+ const base = f.git('branch', '--show-current');
+ fs.writeFileSync(path.join(f.repo, 'initial.txt'), 'estou editando isto');
+ const result = await f.run();
+ assert.equal(result.ok, true, result.error);
+ assert.match(result.syncNote, /Não sincronizei.*alterações não commitadas/);
+ assert.equal(f.git('branch', '--show-current'), base); // não troca a sua branch
+ assert.equal(fs.readFileSync(path.join(f.repo, 'initial.txt'), 'utf8'), 'estou editando isto');
+ assert.equal(fs.existsSync(f.task.cwd), true); // a cópia continua lá, com o trabalho
+ assert.equal(f.git('show', 'ai/test:result.txt'), 'first');
+});
+
+test('rodada sem alterações não troca a branch do seu checkout', async t => {
+ const f = fixture(t); f.settings.syncToLocal = true;
+ const base = f.git('branch', '--show-current');
+ assert.equal((await f.run()).ok, true);
+ assert.equal(f.git('branch', '--show-current'), 'ai/test'); // a 1ª rodada foi sincronizada
+ f.git('checkout', '-q', base); // você voltou para a sua branch
+ f.task.followUp = { content: 'só explique, não altere nada @@noop' };
+ const second = await f.run();
+ assert.equal(second.ok, true, second.error);
+ assert.equal(second.syncNote, undefined);
+ assert.equal(f.git('branch', '--show-current'), base); // não trouxe nada para o seu checkout
+ assert.ok(f.calls().at(-1).cwd.startsWith(f.settings.worktreeRoot)); // rodou numa cópia recriada
 });

@@ -111,8 +111,12 @@ export interface RemoveResult {
  * Apaga a cópia da tarefa (as pastas de trabalho) e mantém a branch (e os commits) no repositório.
  * Não mexe em tarefa em execução. Com alterações não commitadas, falha com DirtyCopyError, a menos que `force`.
  */
-export async function removeCopies(task: Task, worktreeRoot: string, opts: { force?: boolean } = {}): Promise<RemoveResult> {
-  if (task.status === 'running' || task.status === 'queued') {
+export async function removeCopies(
+  task: Task,
+  worktreeRoot: string,
+  opts: { force?: boolean; assumeFinished?: boolean } = {},
+): Promise<RemoveResult> {
+  if (!opts.assumeFinished && (task.status === 'running' || task.status === 'queued')) {
     throw new Error('A tarefa está na fila ou em execução. Espere terminar.');
   }
   const copies = ownedCopies(task, worktreeRoot);
@@ -151,15 +155,21 @@ export interface BringResult extends RemoveResult {
  * Como uma branch não pode estar aberta em dois lugares, a cópia da tarefa é apagada antes
  * (a branch e os commits ficam). Se o checkout tiver alterações não commitadas, não faz nada.
  */
-export async function bringLocal(task: Task, worktreeRoot: string, opts: { force?: boolean } = {}): Promise<BringResult> {
-  if (task.status === 'running' || task.status === 'queued') {
+export async function bringLocal(
+  task: Task,
+  worktreeRoot: string,
+  /** `assumeFinished`: usado pelo próprio runner no fim da rodada, quando a tarefa ainda consta como em execução. */
+  opts: { force?: boolean; assumeFinished?: boolean } = {},
+): Promise<BringResult> {
+  if (!opts.assumeFinished && (task.status === 'running' || task.status === 'queued')) {
     throw new Error('A tarefa está na fila ou em execução. Espere terminar.');
   }
-  const branch = task.branch;
-  const repos = taskRepos(task);
-  if (!branch || !repos.length) {
+  // Cada repositório tem a sua branch (a IA pode nomeá-las diferente); sem branch, não há o que trazer.
+  const repos = taskRepos(task).filter((r) => r.branch ?? task.branch);
+  if (!repos.length) {
     throw new Error('A tarefa ainda não tem branch nesta máquina.');
   }
+  const branchOf = (r: RepoState) => (r.branch ?? task.branch)!;
   const multi = isMulti(repos);
   const label = (r: RepoState) => repoLabel(r.rel, task.repoRoot);
 
@@ -173,6 +183,7 @@ export async function bringLocal(task: Task, worktreeRoot: string, opts: { force
   const toCheckout: RepoState[] = [];
   const alreadyThere: string[] = [];
   for (const r of repos) {
+    const branch = branchOf(r);
     if (!(await branchExists(r.root, branch))) {
       problems.push(`${label(r)}: a branch ${branch} não existe mais.`);
       continue;
@@ -200,6 +211,7 @@ export async function bringLocal(task: Task, worktreeRoot: string, opts: { force
   const removed = await removeCopies(task, worktreeRoot, opts);
   const checkedOut: string[] = [];
   for (const r of toCheckout) {
+    const branch = branchOf(r);
     try {
       await git(r.root, ['checkout', branch]);
       checkedOut.push(label(r));

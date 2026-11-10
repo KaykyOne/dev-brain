@@ -2,7 +2,7 @@
   "name": "agent-tasks",
   "displayName": "Agent Tasks — fila de tarefas para Claude e Codex",
   "description": "Fila de tarefas para Claude Code e Codex: cadastre no VS Code ou no DevBrain, com anexos, e o agente executa numa branch própria e avisa quando terminar.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "kaykyzioti",
   "license": "MIT",
   "engines": {
@@ -272,12 +272,7 @@
         "agentTasks.branchPrefix": {
           "type": "string",
           "default": "ai/",
-          "description": "Prefixo das branches criadas automaticamente."
-        },
-        "agentTasks.letAgentRenameBranch": {
-          "type": "boolean",
-          "default": true,
-          "description": "Quando a branch for criada automaticamente, pedir para a IA renomeá-la com um nome descritivo."
+          "description": "Prefixo da branch que a extensão cria só como último recurso, quando a IA não criou nenhuma e houve alterações a preservar."
         },
         "agentTasks.autoCommit": {
           "type": "boolean",
@@ -418,6 +413,11 @@
           },
           "default": [],
           "description": "Sugestões de modelo do Codex nos formulários (o padrão do ~/.codex/config.toml já entra)."
+        },
+        "agentTasks.syncToLocal": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Ao fim de **cada rodada** da IA, trazer a branch da tarefa para o seu checkout (o do repositório original), para você testar sem passos manuais. Só age se o seu checkout estiver sem alterações; senão avisa e deixa a branch como está. As rodadas seguintes da conversa passam a rodar no seu checkout."
         }
       }
     }

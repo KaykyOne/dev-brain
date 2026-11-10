@@ -10,13 +10,14 @@ import {
   headCommit,
   isClean,
   isValidBranchName,
+  listBranches,
   tryGit,
   worktrees,
 } from './git';
 import { formatAgentError } from './agentError';
 import { AGENT_LABEL, RepoState, RunnerSettings, Task } from './types';
 import { findRepos, repoLabel } from './workspace';
-import { isInside } from './worktree';
+import { bringLocal, isInside } from './worktree';
 
 export interface RunResult {
   ok: boolean;
@@ -28,6 +29,8 @@ export interface RunResult {
   sessionId?: string;
   /** Plano gerado nesta execução (fase de planejamento). */
   plan?: string;
+  /** Aviso sobre a sincronização com o checkout local ao fim da rodada. */
+  syncNote?: string;
 }
 
 interface AgentCall {
@@ -51,7 +54,7 @@ interface AgentOutcome {
 export type TaskPatch = Partial<
   Pick<
     Task,
-    'branch' | 'createBranch' | 'baseRef' | 'autoNamedBranch' | 'cwd' | 'worktreePath' | 'startCommit' | 'repoStates' | 'plan' | 'sessionId'
+    'branch' | 'createBranch' | 'baseRef' | 'cwd' | 'worktreePath' | 'startCommit' | 'repoStates' | 'plan' | 'sessionId'
   >
 >;
 
@@ -119,6 +122,10 @@ export class TaskRun {
   private cancelled = false;
   private killTimer?: NodeJS.Timeout;
   private units: Unit[] = [];
+  /** A IA cria a branch (a cópia nasce sem branch e a extensão descobre o nome no fim). */
+  private aiBranch = false;
+  /** Branches que já existiam em cada repositório antes da rodada (para saber quais a IA criou). */
+  private readonly preBranches = new Map<Unit, Set<string>>();
 
   constructor(
     private readonly task: Task,
@@ -213,7 +220,7 @@ export class TaskRun {
         turnStart.set(u, await headCommit(u.dir));
         u.wasClean = await isClean(u.dir);
       }
-      this.log(`[agent-tasks] Diretório: ${cwd}\n[agent-tasks] Branch: ${t.branch}\n`);
+      this.log(`[agent-tasks] Diretório: ${cwd}\n[agent-tasks] Branch: ${t.branch ?? '(a IA vai criar)'}\n`);
 
       if (this.settings.setupCommand.trim()) {
         for (const u of this.units.filter((u) => u.fresh)) {
@@ -254,23 +261,21 @@ export class TaskRun {
       }
       const agentResult = { ok: outcome.ok, exitCode: outcome.exitCode, summary: outcome.summary, error: outcome.error };
 
-      // Nome de branch sugerido pela IA (linha "BRANCH: ...").
-      const suggestion = extractBranchSuggestion(agentResult.summary);
-      if (suggestion) {
-        agentResult.summary = suggestion.rest;
-        if (!continuing && t.autoNamedBranch && this.settings.letAgentRenameBranch && !this.cancelled) {
-          await this.renameBranch(suggestion.name);
+      // Com nome definido: a IA pode ter trocado de branch por conta própria (em todos os repositórios).
+      if (!this.aiBranch) {
+        const now = new Set((await Promise.all(this.units.map((u) => currentBranch(u.dir)))).filter(Boolean));
+        if (now.size === 1 && !now.has(t.branch!)) {
+          const renamed = [...now][0]!;
+          this.log(`[agent-tasks] Branch alterada pela IA: ${t.branch} → ${renamed}\n`);
+          for (const u of this.units) {
+            u.branch = renamed;
+          }
+          this.patch({ branch: renamed });
         }
-      }
-      // A IA também pode ter renomeado por conta própria (em todos os repositórios).
-      const now = new Set((await Promise.all(this.units.map((u) => currentBranch(u.dir)))).filter(Boolean));
-      if (now.size === 1 && !now.has(t.branch!)) {
-        const renamed = [...now][0]!;
-        this.log(`[agent-tasks] Branch renomeada: ${t.branch} → ${renamed}\n`);
-        this.patch({ branch: renamed });
       }
 
       let committed = false;
+      const changedThisRound = new Set<Unit>();
       for (const u of this.units) {
         if (!this.cancelled && this.settings.autoCommit && u.wasClean && !(await isClean(u.dir))) {
           try {
@@ -291,9 +296,15 @@ export class TaskRun {
         const start = turnStart.get(u);
         const changedNow = (!!start && !!end && end !== start) || !(await isClean(u.dir));
         u.touched = !!u.touched || changedNow;
+        if (changedNow) {
+          changedThisRound.add(u);
+        }
         committed = committed || (!!start && !!end && end !== start);
       }
 
+      if (this.aiBranch) {
+        await this.adoptAiBranches();
+      }
       if (this.multi) {
         await this.dropEmptyBranches();
         const touched = this.units.filter((u) => u.touched).map((u) => this.label(u));
@@ -301,7 +312,13 @@ export class TaskRun {
       }
       this.publishUnits();
 
-      return { ...agentResult, cancelled: this.cancelled, committed, sessionId, plan: newPlan };
+      // Sincronização: ao fim de cada rodada, traz a branch para o checkout original (se estiver limpo).
+      let syncNote: string | undefined;
+      if (this.settings.syncToLocal && agentResult.ok && !this.cancelled && [...changedThisRound].some((u) => !u.dropped)) {
+        syncNote = await this.syncToLocal();
+      }
+
+      return { ...agentResult, cancelled: this.cancelled, committed, sessionId, plan: newPlan, syncNote };
     } catch (e) {
       const msg = (e as Error).message;
       this.log(`\n[agent-tasks] ERRO: ${msg}\n`);
@@ -324,39 +341,55 @@ export class TaskRun {
     const t = this.task;
     const states = t.repoStates ?? [];
     const branch = t.branch;
-    if (!states.length || !branch) {
-      throw new Error('A pasta da execução anterior não existe mais nesta máquina. Use "Rodar de novo".');
+    const gone = new Error('A pasta da execução anterior não existe mais nesta máquina. Use "Rodar de novo".');
+    if (!states.length) {
+      throw gone;
     }
     this.units = states.map((s) => ({ ...s, hasBranch: !s.dropped, fresh: false }));
+
+    // A IA não criou branch (nada foi alterado): só dá para continuar se a cópia ainda existe.
+    if (!branch && !states.some((s) => s.branch)) {
+      const live = states.filter((s) => !s.dropped);
+      if (live.length === 1 && fs.existsSync(live[0].dir)) {
+        return { cwd: live[0].dir, worktreePath: live[0].worktree ? live[0].dir : undefined };
+      }
+      throw gone;
+    }
+
     const wtRoot = this.settings.worktreeRoot;
+    const fallbackName = branch ?? `ia-${slugify(t.title, 36)}`;
     // Pasta da tarefa (pasta pai de vários repositórios): a original, se ainda for da extensão.
-    const taskDir = t.cwd && isInside(t.cwd, wtRoot) ? t.cwd : this.taskDirFor(branch);
+    const taskDir = t.cwd && isInside(t.cwd, wtRoot) ? t.cwd : this.taskDirFor(fallbackName);
     const copyPath = (u: Unit) =>
-      this.multi ? path.join(taskDir, u.rel) : u.worktree && isInside(u.dir, wtRoot) ? u.dir : this.taskDirFor(branch);
+      this.multi ? path.join(taskDir, u.rel) : u.worktree && isInside(u.dir, wtRoot) ? u.dir : this.taskDirFor(fallbackName);
 
     for (const u of this.units) {
+      const ub = u.branch ?? branch;
       await tryGit(u.root, ['worktree', 'prune']);
+      if (!ub) {
+        continue; // repositório sem branch (nada alterado): segue como está
+      }
       if (u.dropped) {
         // A branch vazia foi removida no fim do turno anterior: recria, caso a conversa agora precise deste repositório.
         u.created = true;
         u.dropped = false;
         u.touched = false;
         if (u.worktree) {
-          await this.addWorktree(u, copyPath(u), branch);
+          await this.addWorktree(u, copyPath(u), ub);
           u.fresh = false;
         } else {
-          await this.checkoutInPlace(u, branch);
+          await this.checkoutInPlace(u, ub);
         }
         continue;
       }
-      if (fs.existsSync(u.dir) && (await currentBranch(u.dir)) === branch) {
+      if (fs.existsSync(u.dir) && (await currentBranch(u.dir)) === ub) {
         continue;
       }
-      if (!(await branchExists(u.root, branch))) {
-        throw new Error(`A branch ${branch} não existe mais ${this.multi ? `em ${this.label(u)}` : 'neste repositório'}. Use "Rodar de novo".`);
+      if (!(await branchExists(u.root, ub))) {
+        throw new Error(`A branch ${ub} não existe mais ${this.multi ? `em ${this.label(u)}` : 'neste repositório'}. Use "Rodar de novo".`);
       }
       // A branch já está aberta em outro lugar (ex.: trazida para o checkout local)?
-      const open = (await worktrees(u.root)).find((w) => w.branch === branch);
+      const open = (await worktrees(u.root)).find((w) => w.branch === ub);
       if (open && fs.existsSync(open.path)) {
         u.dir = open.path;
         u.worktree = path.resolve(open.path) !== path.resolve(u.root);
@@ -367,7 +400,7 @@ export class TaskRun {
       this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': r' : 'R'}ecriando a cópia da tarefa em ${dir}\n`);
       const wasCreated = u.created;
       u.created = false;
-      await this.addWorktree(u, dir, branch);
+      await this.addWorktree(u, dir, ub);
       u.created = wasCreated;
     }
 
@@ -403,7 +436,7 @@ export class TaskRun {
       ...this.attachmentLines(),
       '',
       '---',
-      `Você está em ${cwd}${repos}, na branch ${t.branch}.`,
+      `Você está em ${cwd}${repos}${t.branch ? `, na branch ${t.branch}` : ' (a branch será criada na execução)'}.`,
       'NÃO altere nenhum arquivo nem rode comandos que modifiquem o projeto: só leia e investigue o código.',
       'Produza um plano de implementação para outro agente executar: arquivos a alterar, passos em ordem, decisões tomadas, riscos e como validar (testes/comandos).',
       'Sua mensagem final deve ser o plano completo, em português, em Markdown.',
@@ -500,7 +533,10 @@ export class TaskRun {
       for (const u of this.units.filter((u) => u.created && !u.baseRef?.includes(name))) {
         this.log(`[agent-tasks] ${this.label(u)}: a branch ${name} não existe aqui; será criada a partir de ${u.baseRef}.\n`);
       }
-      this.patch({ branch: name, createBranch: this.units.some((u) => u.created), baseRef: this.units[0].baseRef, autoNamedBranch: false });
+      for (const u of this.units) {
+        u.branch = name;
+      }
+      this.patch({ branch: name, createBranch: this.units.some((u) => u.created), baseRef: this.units[0].baseRef });
       return;
     }
 
@@ -527,63 +563,33 @@ export class TaskRun {
       u.baseRef = base;
     }
 
-    let name = requested;
-    let autoNamed = false;
-    if (!name) {
-      autoNamed = true;
-      const reserved = this.reserved();
-      const stem = `${this.settings.branchPrefix}${slugify(t.title)}`;
-      name = stem;
-      for (let n = 2; (await this.anyHasBranch(name)) || reserved.has(name); n++) {
-        name = `${stem}-${n}`;
+    if (!requested) {
+      // A IA cria a branch (seguindo as skills e convenções do projeto): a cópia nasce sem branch.
+      this.aiBranch = true;
+      for (const u of this.units) {
+        u.hasBranch = false;
+        u.created = false;
+        this.preBranches.set(u, new Set((await listBranches(u.root)).local));
       }
+      this.patch({ branch: undefined, createBranch: false, baseRef: this.units[0].baseRef });
+      return;
     }
-    for (const u of this.units) {
-      u.hasBranch = await branchExists(u.root, name);
-      u.created = !u.hasBranch;
-      if (u.hasBranch) {
-        this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': a' : 'A'} branch ${name} já existe: a tarefa continua nela.\n`);
-      }
-    }
-    this.patch({ branch: name, createBranch: this.units.some((u) => u.created), baseRef: this.units[0].baseRef, autoNamedBranch: autoNamed });
-  }
 
-  /** Renomeia a branch (em todos os repositórios) para o nome sugerido pela IA. */
-  private async renameBranch(wanted: string): Promise<void> {
-    const from = this.task.branch!;
-    if (wanted === from) {
-      return;
-    }
-    if (!(await isValidBranchName(this.units[0].root, wanted))) {
-      this.log(`[agent-tasks] Nome sugerido inválido, mantendo ${from}: ${wanted}\n`);
-      return;
-    }
-    let name = wanted;
-    for (let n = 2; await this.anyHasBranch(name); n++) {
-      name = `${wanted}-${n}`;
-    }
-    let renamed = false;
     for (const u of this.units) {
-      if (!(await branchExists(u.root, from))) {
-        continue;
-      }
-      try {
-        await git(u.root, ['branch', '-m', from, name]);
-        renamed = true;
-      } catch (e) {
-        this.log(`[agent-tasks] ${this.label(u)}: não foi possível renomear a branch: ${(e as Error).message}\n`);
+      u.hasBranch = await branchExists(u.root, requested);
+      u.created = !u.hasBranch;
+      u.branch = requested;
+      if (u.hasBranch) {
+        this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': a' : 'A'} branch ${requested} já existe: a tarefa continua nela.\n`);
       }
     }
-    if (renamed) {
-      this.log(`[agent-tasks] Branch renomeada: ${from} → ${name}\n`);
-      this.patch({ branch: name });
-    }
+    this.patch({ branch: requested, createBranch: this.units.some((u) => u.created), baseRef: this.units[0].baseRef });
   }
 
   /** Num workspace com vários repositórios, remove a branch criada em repositórios que o agente não alterou. */
   private async dropEmptyBranches(): Promise<void> {
-    const branch = this.task.branch!;
-    for (const u of this.units.filter((u) => u.created && !u.touched)) {
+    for (const u of this.units.filter((u) => u.created && !u.touched && !u.dropped && u.branch)) {
+      const branch = u.branch!;
       try {
         if (u.worktree) {
           await git(u.root, ['worktree', 'remove', '--force', u.dir]);
@@ -601,6 +607,100 @@ export class TaskRun {
     }
   }
 
+  /**
+   * Modo "a IA cria a branch": descobre, em cada repositório, a branch em que o trabalho ficou.
+   * Se a IA não criou nenhuma mas houve alterações, cria uma para o trabalho não se perder; sem alterações, a cópia some.
+   */
+  private async adoptAiBranches(): Promise<void> {
+    const t = this.task;
+    const found = new Map<Unit, string>();
+    for (const u of this.units) {
+      const cur = await currentBranch(u.dir);
+      if (cur) {
+        found.set(u, cur);
+        u.branch = cur;
+        // Só vale como "criada pela tarefa" (e removível se vazia) se não existia antes.
+        u.created = !this.preBranches.get(u)?.has(cur);
+      }
+    }
+    for (const u of this.units) {
+      if (found.has(u)) {
+        continue;
+      }
+      if (!u.worktree) {
+        continue; // no seu checkout, sem branch: nada a fazer
+      }
+      if (!u.touched) {
+        if (this.multi) {
+          try {
+            await git(u.root, ['worktree', 'remove', '--force', u.dir]);
+            u.dropped = true;
+            this.log(`[agent-tasks] ${this.label(u)}: sem alterações, a cópia foi removida.\n`);
+          } catch (e) {
+            this.log(`[agent-tasks] ${this.label(u)}: não foi possível remover a cópia vazia: ${(e as Error).message}\n`);
+          }
+        }
+        continue;
+      }
+      // Houve trabalho em HEAD destacado: dá um nome para não perder os commits ao apagar a cópia.
+      const name = await this.fallbackBranchName(found);
+      try {
+        await git(u.dir, ['switch', '-c', name]);
+        u.branch = name;
+        u.created = true;
+        found.set(u, name);
+        this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': a' : 'A'} IA não criou uma branch; criei ${name} para preservar o trabalho.\n`);
+      } catch (e) {
+        this.log(`[agent-tasks] ${this.label(u)}: não foi possível criar a branch ${name}: ${(e as Error).message}\n`);
+      }
+    }
+    // Branch da tarefa: a mais comum entre os repositórios que ficaram.
+    const counts = new Map<string, number>();
+    for (const u of this.units.filter((u) => !u.dropped && u.branch)) {
+      counts.set(u.branch!, (counts.get(u.branch!) ?? 0) + 1);
+    }
+    const main = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (main) {
+      this.log(`[agent-tasks] Branch da tarefa: ${main}${counts.size > 1 ? ` (a IA usou ${counts.size} nomes diferentes: ${[...counts.keys()].join(', ')})` : ''}\n`);
+      this.patch({ branch: main });
+    } else {
+      this.log('[agent-tasks] A IA não criou nenhuma branch e nada foi alterado.\n');
+    }
+  }
+
+  private async fallbackBranchName(found: Map<Unit, string>): Promise<string> {
+    const known = [...found.values()][0];
+    if (known) {
+      return known;
+    }
+    const reserved = this.reserved();
+    const stem = `${this.settings.branchPrefix}${slugify(this.task.title)}`;
+    let name = stem;
+    for (let n = 2; (await this.anyHasBranch(name)) || reserved.has(name); n++) {
+      name = `${stem}-${n}`;
+    }
+    return name;
+  }
+
+  /** Traz a branch da tarefa para o checkout original. Nunca lança: o resultado vira um aviso. */
+  private async syncToLocal(): Promise<string | undefined> {
+    const t = this.task;
+    try {
+      const result = await bringLocal(t, this.settings.worktreeRoot, { assumeFinished: true });
+      this.patch(result.patch);
+      if (!result.checkedOut.length && !result.removed.length) {
+        return undefined; // já estava tudo no seu checkout
+      }
+      const msg = `Branch ${t.branch} trazida para o seu checkout (${[...result.checkedOut, ...result.alreadyThere].join(', ')}).`;
+      this.log(`[agent-tasks] ${msg}\n`);
+      return msg;
+    } catch (e) {
+      const msg = `Não sincronizei com o seu checkout: ${(e as Error).message}`;
+      this.log(`[agent-tasks] ${msg}\n`);
+      return msg;
+    }
+  }
+
   private taskDirFor(branch: string): string {
     const root = this.task.repoRoot;
     return path.join(
@@ -612,6 +712,9 @@ export class TaskRun {
 
   /** Cria (ou reaproveita) onde o agente vai trabalhar. Retorna o diretório do agente. */
   private async prepareWorkspace(): Promise<{ cwd: string; worktreePath?: string }> {
+    if (this.aiBranch) {
+      return this.prepareAiWorkspace();
+    }
     const t = this.task;
     const branch = t.branch!;
 
@@ -687,6 +790,38 @@ export class TaskRun {
     return { cwd: t.repoRoot };
   }
 
+  /** Modo "a IA cria a branch": cópia isolada sem branch (HEAD destacado na base), ou o próprio checkout. */
+  private async prepareAiWorkspace(): Promise<{ cwd: string; worktreePath?: string }> {
+    const t = this.task;
+    for (const u of this.units) {
+      u.previousBranch = await currentBranch(u.root);
+    }
+    if (!t.useWorktree) {
+      this.log('[agent-tasks] Sem worktree: a IA trabalha no seu checkout atual.\n');
+      return { cwd: t.repoRoot };
+    }
+    const taskDir = this.taskDirFor(`ia-${slugify(t.title, 36)}`);
+    if (!this.multi) {
+      await this.addDetachedWorktree(this.units[0], taskDir);
+      return { cwd: taskDir, worktreePath: taskDir };
+    }
+    fs.mkdirSync(taskDir, { recursive: true });
+    for (const u of this.units) {
+      await this.addDetachedWorktree(u, path.join(taskDir, u.rel));
+    }
+    this.copyTopLevelFiles(t.repoRoot, taskDir);
+    return { cwd: taskDir, worktreePath: taskDir };
+  }
+
+  private async addDetachedWorktree(u: Unit, dir: string): Promise<void> {
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': c' : 'C'}ópia isolada, ainda sem branch, a partir de ${u.baseRef}\n`);
+    await git(u.root, ['worktree', 'add', '--detach', dir, u.baseRef || 'HEAD']);
+    u.dir = dir;
+    u.worktree = true;
+    u.fresh = true;
+  }
+
   private async addWorktree(u: Unit, dir: string, branch: string): Promise<void> {
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     if (u.created) {
@@ -755,22 +890,32 @@ export class TaskRun {
   private buildPrompt(cwd: string, plan?: string): string {
     const t = this.task;
     const s = this.settings;
+    const ai = this.aiBranch;
+    const base = this.units[0]?.baseRef;
+    const inPlace = !this.units[0]?.worktree;
     const lines = this.multi
       ? [
           `- Workspace com ${this.units.length} repositórios git, cada um numa pasta: ${this.units.map((u) => `${u.rel}/`).join(', ')}`,
           `- Diretório de trabalho (pasta pai): ${cwd}`,
-          `- Todos os repositórios estão na branch ${t.branch}. Trabalhe só nela e não troque de branch. Mexa apenas nos repositórios que a tarefa exigir.`,
+          ...(ai
+            ? [
+                inPlace
+                  ? '- Você trabalha direto nos checkouts dos repositórios.'
+                  : '- Cada repositório é uma cópia isolada, ainda sem branch.',
+                '- Em cada repositório que for alterar, crie a branch ANTES de editar qualquer arquivo, seguindo as convenções e as skills do projeto (inclusive as do MCP devbrain, se estiver disponível), e use o MESMO nome em todos. Depois trabalhe só nela e não troque de branch.',
+                '- Não crie branch nem altere nada nos repositórios que a tarefa não exigir.',
+              ]
+            : [`- Todos os repositórios estão na branch ${t.branch}. Trabalhe só nela e não troque de branch. Mexa apenas nos repositórios que a tarefa exigir.`]),
         ]
       : [
           `- Repositório: ${t.repoRoot}`,
-          `- Diretório de trabalho: ${cwd}`,
-          `- Branch: ${t.branch} — trabalhe somente nela, não troque de branch.`,
+          `- Diretório de trabalho: ${cwd}${ai && !inPlace ? ` (cópia isolada do repositório, ainda sem branch, a partir de ${base})` : ''}`,
+          ...(ai
+            ? [
+                '- Crie a branch deste trabalho ANTES de editar qualquer arquivo, seguindo as convenções e as skills do projeto (inclusive as do MCP devbrain, se estiver disponível). Depois trabalhe só nela e não troque de branch.',
+              ]
+            : [`- Branch: ${t.branch} — trabalhe somente nela, não troque de branch.`]),
         ];
-    if (t.autoNamedBranch && s.letAgentRenameBranch) {
-      lines.push(
-        `- O nome "${t.branch}" é provisório. Não renomeie a branch você mesmo: na ÚLTIMA linha da sua resposta escreva \`BRANCH: <nome>\` com um nome curto e descritivo seguindo as convenções do repositório (ex.: feat/..., fix/...). A extensão faz o rename${this.multi ? ' em todos os repositórios' : ''}.`,
-      );
-    }
     lines.push(
       s.autoCommit
         ? `- Você pode fazer commits${this.multi ? ' (em cada repositório)' : ''}. O que ficar sem commit ao final será commitado automaticamente.`
@@ -1019,23 +1164,6 @@ export class TaskRun {
       child.stdin?.end(prompt);
     });
   }
-}
-
-function extractBranchSuggestion(summary: string | undefined): { name: string; rest: string } | undefined {
-  if (!summary) {
-    return undefined;
-  }
-  const re = /^[ \t>*_-]*BRANCH:\s*[`"']?([^\s`"']+)[`"']?[ \t*_]*$/gim;
-  let match: RegExpExecArray | null;
-  let last: RegExpExecArray | undefined;
-  while ((match = re.exec(summary))) {
-    last = match;
-  }
-  if (!last) {
-    return undefined;
-  }
-  const rest = (summary.slice(0, last.index) + summary.slice(last.index + last[0].length)).trim();
-  return { name: last[1], rest };
 }
 
 function describeToolInput(input: any): string {

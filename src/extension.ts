@@ -202,25 +202,28 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
       : t.startCommit
         ? [{ rel: '.', root: t.repoRoot, dir: t.cwd ?? t.repoRoot, worktree: !!t.worktreePath, created: !!t.createBranch, startCommit: t.startCommit }]
         : [];
-    if (!states.length || !t.branch) {
-      void vscode.window.showInformationMessage('A tarefa ainda não começou nesta máquina.');
+    if (!states.length || !states.some((st) => st.branch ?? t.branch)) {
+      void vscode.window.showInformationMessage(
+        states.length ? 'Nenhuma branch foi criada: a IA não alterou nada.' : 'A tarefa ainda não começou nesta máquina.',
+      );
       return;
     }
     const multi = states.length > 1 || states[0].rel !== '.';
-    const parts: string[] = [`# ${t.title} — ${t.branch}`];
+    const parts: string[] = [`# ${t.title} — ${t.branch ?? 'sem branch'}`];
     for (const st of states) {
-      if (st.dropped || !st.startCommit) {
+      const branch = st.branch ?? t.branch; // a IA pode ter dado nomes diferentes em cada repositório
+      if (st.dropped || !st.startCommit || !branch) {
         continue;
       }
       const dir = fs.existsSync(st.dir) ? st.dir : st.root;
-      const committed = (await tryGit(dir, ['diff', `${st.startCommit}..${t.branch}`])) ?? '';
+      const committed = (await tryGit(dir, ['diff', `${st.startCommit}..${branch}`])) ?? '';
       const pending = fs.existsSync(st.dir) && (st.worktree || t.status === 'running') ? (await tryGit(dir, ['diff', 'HEAD'])) ?? '' : '';
       if (!committed && !pending && multi) {
         continue;
       }
-      const log = (await tryGit(dir, ['log', '--oneline', `${st.startCommit}..${t.branch}`])) ?? '';
+      const log = (await tryGit(dir, ['log', '--oneline', `${st.startCommit}..${branch}`])) ?? '';
       if (multi) {
-        parts.push(`\n# ===== ${st.rel} =====`);
+        parts.push(`\n# ===== ${st.rel}${st.branch ? ` (${st.branch})` : ''} =====`);
       }
       parts.push(`# Commits:\n${log.replace(/^/gm, '#   ')}`, committed);
       if (pending) {

@@ -23,7 +23,7 @@ export function readRunnerSettings(worktreeRoot: string): RunnerSettings {
     worktreeRoot,
     setupCommand: c.get('worktreeSetupCommand', ''),
     autoCommit: c.get('autoCommit', true),
-    letAgentRenameBranch: c.get('letAgentRenameBranch', true),
+    syncToLocal: c.get('syncToLocal', true),
     promptPreamble: c.get('promptPreamble', ''),
     branchPrefix: c.get('branchPrefix', 'ai/'),
   };
