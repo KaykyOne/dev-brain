@@ -206,3 +206,9 @@ body.vscode-dark .tabs-trigger[aria-selected=true] { background: var(--input-bg)
 .alert.destructive { color: var(--destructive); border-color: color-mix(in oklch, var(--destructive) 30%, transparent); background: color-mix(in oklch, var(--destructive) 6%, transparent); }
 .alert .icon { margin-top: 2px; }
 .kbd { display: inline-flex; align-items: center; height: 20px; padding: 0 5px; border-radius: 4px; background: var(--muted); color: var(--muted-foreground); font-family: var(--font-sans); font-size: 11px; font-weight: 500; }
+
+/* ---------- Seletor de modelo ---------- */
+.model-pick { display: grid; gap: 6px; min-width: 0; }
+.model-pick .input[hidden] { display: none; }
+.select optgroup { font-weight: 600; font-style: normal; color: var(--muted-foreground); }
+.select option { font-weight: 400; color: var(--foreground); }

@@ -2,7 +2,7 @@
   "name": "agent-tasks",
   "displayName": "Agent Tasks — fila de tarefas para Claude e Codex",
   "description": "Fila de tarefas para Claude Code e Codex: cadastre no VS Code ou no DevBrain, com anexos, e o agente executa numa branch própria e avisa quando terminar.",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "publisher": "kaykyzioti",
   "license": "MIT",
   "engines": {
@@ -389,12 +389,8 @@
           "items": {
             "type": "string"
           },
-          "default": [
-            "opus",
-            "sonnet",
-            "haiku"
-          ],
-          "description": "Sugestões de modelo do Claude Code nos formulários."
+          "default": [],
+          "markdownDescription": "Modelos extras do Claude Code para os seletores (ex.: um ID completo). A lista já traz os apelidos que a CLI aceita (`opus`, `sonnet`, `haiku`, `fable`...) e os IDs conhecidos."
         },
         "agentTasks.codex.planModel": {
           "type": "string",
@@ -412,7 +408,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Sugestões de modelo do Codex nos formulários (o padrão do ~/.codex/config.toml já entra)."
+          "markdownDescription": "Modelos extras do Codex para os seletores. A lista já traz todos os modelos que o Codex oferece à sua conta (lidos do `~/.codex/models_cache.json`)."
         },
         "agentTasks.syncToLocal": {
           "type": "boolean",

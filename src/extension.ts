@@ -5,6 +5,7 @@ import { DevBrainClient, detectFromClaudeConfig, normalizeBaseUrl } from './devb
 import { git, tryGit, worktrees } from './git';
 import { EditTaskPanel } from './editTaskPanel';
 import { ChatPanel } from './chatPanel';
+import { modelCatalog } from './executor';
 import { NewTaskPanel } from './newTaskPanel';
 import { detectSlug, saveProjectLink, workspaceRepoRoots } from './projects';
 import { LocalTaskQueue } from './queue';
@@ -23,6 +24,9 @@ async function createQueue(ctx: vscode.ExtensionContext): Promise<TaskQueueApi> 
 }
 
 export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
+  // Modelos: lidos das CLIs. Os apelidos do Claude levam ~13 s, então são buscados em segundo plano e ficam em cache.
+  modelCatalog.useStore(ctx.globalState);
+  void modelCatalog.refresh();
   let queue = await createQueue(ctx);
   const view = new QueueViewProvider(ctx.extensionUri, queue);
   ctx.subscriptions.push(

@@ -56,9 +56,9 @@ const BODY = `
     <div class="field"><label class="label" for="prompt">Instruções</label><textarea id="prompt" class="textarea" required maxlength="50000"></textarea></div>
     <div class="field"><label class="label" for="agent">Agente</label><select id="agent" class="select"><option value="claude">Claude Code</option><option value="codex">Codex</option></select></div>
     <div class="models">
-      <div class="field"><label class="label" for="planModel">Modelo de planejamento</label><input id="planModel" class="input mono" list="models" placeholder="padrão da CLI"></div>
-      <div class="field"><label class="label" for="execModel">Modelo de execução</label><input id="execModel" class="input mono" list="models" placeholder="padrão da CLI"></div>
-    </div><datalist id="models"></datalist>
+      <div class="field"><label class="label" for="planModelSel">Modelo de planejamento</label><div class="model-pick"><div class="select-wrap"><select id="planModelSel" class="select"></select><span data-icon="chevronDown"></span></div><input id="planModel" class="input mono" hidden placeholder="ID do modelo"></div></div>
+      <div class="field"><label class="label" for="execModelSel">Modelo de execução</label><div class="model-pick"><div class="select-wrap"><select id="execModelSel" class="select"></select><span data-icon="chevronDown"></span></div><input id="execModel" class="input mono" hidden placeholder="ID do modelo"></div></div>
+    </div>
     <label class="check"><input id="planFirst" type="checkbox">Planejar antes de executar</label>
   </fieldset>
   <p id="error" class="error" role="alert"></p>
@@ -66,9 +66,11 @@ const BODY = `
 </form>`;
 const SCRIPT = `
   let models = null, saving = false;
-  function suggestions() { $('models').innerHTML = models ? models[$('agent').value].suggestions.map(m => '<option value="' + esc(m) + '">').join('') : ''; }
+  document.querySelectorAll('[data-icon]').forEach((el) => { el.outerHTML = icon(el.dataset.icon, 'sm'); });
+  const pickers = { planModel: modelPicker('planModel'), execModel: modelPicker('execModel') };
+  function suggestions() { if (!models) return; const m = models[$('agent').value]; pickers.planModel.setOptions(modelOptions(m)); pickers.execModel.setOptions(modelOptions(m)); }
   function busy(on) { saving = on; $('fields').disabled = on; $('save').disabled = on; $('cancel').disabled = on; $('save').textContent = on ? 'Salvando…' : 'Salvar alterações'; }
-  $('agent').addEventListener('change', () => { $('planModel').value = ''; $('execModel').value = ''; suggestions(); });
+  $('agent').addEventListener('change', () => { $('planModel').value = ''; $('execModel').value = ''; suggestions(); pickers.planModel.setValue(''); pickers.execModel.setValue(''); });
   $('cancel').addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
   $('form').addEventListener('submit', e => {
     e.preventDefault(); if (saving) return;
@@ -78,7 +80,8 @@ const SCRIPT = `
     vscode.postMessage({ type: 'save', values });
   });
   window.addEventListener('message', ({data}) => {
-    if (data.type === 'init') { for (const [key, value] of Object.entries(data.values)) { if (key === 'planFirst') $(key).checked = value; else $(key).value = value; } models = data.models; suggestions(); }
+    if (data.type === 'init') { for (const [key, value] of Object.entries(data.values)) { if (key === 'planFirst') $(key).checked = value; else $(key).value = value; } models = data.models; suggestions(); pickers.planModel.setValue(data.values.planModel); pickers.execModel.setValue(data.values.execModel); }
+    else if (data.type === 'models') { models = data.models; suggestions(); }
     else if (data.type === 'error') { busy(false); $('error').textContent = data.message; }
   });
   vscode.postMessage({ type: 'ready' });

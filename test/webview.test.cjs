@@ -74,3 +74,38 @@ test('lista lateral: ações sempre abertas, com botão para recolher, sem regra
  assert.ok(html.includes('data-more'));
  assert.ok(html.includes('.task.compact .actions'));
 });
+
+test('seletor de modelo: todas as opções ficam disponíveis, mesmo com um modelo já escolhido', () => {
+ // O <input list> antigo filtrava as sugestões pelo que estava digitado: com "opus" no campo só aparecia "opus".
+ const els = new Map();
+ const el = () => ({ value: '', innerHTML: '', hidden: false, listeners: {}, addEventListener(n, f) { this.listeners[n] = f; }, focus() { this.focused = true; } });
+ const document = { getElementById: (id) => { if (!els.has(id)) els.set(id, el()); return els.get(id); } };
+ const prelude = script(formHtml()).split('let repos')[0]; // só o prelúdio compartilhado (inclui o seletor)
+ const ctx = vm.createContext({ document, window: { addEventListener() {} }, acquireVsCodeApi: () => ({ postMessage() {} }), console });
+ vm.runInContext(prelude, ctx);
+ vm.runInContext(`var pick = modelPicker('m'); pick.setOptions([
+   { id: 'opus', label: 'Opus', group: 'Apelidos' }, { id: 'sonnet', label: 'Sonnet', group: 'Apelidos' },
+   { id: 'gpt-6-sol', label: 'GPT-6-Sol', group: 'Codex' } ]);`, ctx);
+ const sel = els.get('mSel'), inp = els.get('m');
+ const ids = () => [...sel.innerHTML.matchAll(/<option value="([^"]*)"/g)].map(m => m[1]);
+ assert.deepEqual(ids(), ['', 'opus', 'sonnet', 'gpt-6-sol', '__custom__']); // padrão + todos + "Outro"
+ assert.match(sel.innerHTML, /<optgroup label="Apelidos">/);
+
+ vm.runInContext("pick.setValue('opus')", ctx);
+ assert.equal(sel.value, 'opus'); assert.equal(inp.hidden, true);
+ assert.deepEqual(ids(), ['', 'opus', 'sonnet', 'gpt-6-sol', '__custom__']); // escolher "opus" não esconde os outros
+
+ sel.value = 'gpt-6-sol'; sel.listeners.change(); // o usuário escolhe outro na lista
+ assert.equal(inp.value, 'gpt-6-sol'); assert.equal(inp.hidden, true);
+
+ sel.value = '__custom__'; sel.listeners.change(); // "Outro": abre o campo, limpo, para digitar qualquer ID
+ assert.equal(inp.hidden, false); assert.equal(inp.value, ''); assert.equal(inp.focused, true);
+ inp.value = 'meu-modelo-novo';
+ vm.runInContext("pick.setValue('meu-modelo-novo')", ctx);
+ assert.equal(sel.value, '__custom__'); assert.equal(inp.hidden, false); // valor fora da lista continua válido
+ assert.equal(vm.runInContext('pick.value()', ctx), 'meu-modelo-novo');
+
+ sel.value = ''; sel.listeners.change(); // "Padrão da CLI"
+ assert.equal(inp.value, ''); assert.equal(inp.hidden, true);
+ assert.equal(vm.runInContext("modelOptions({ suggestions: ['x'] })[0].id", ctx), 'x'); // reserva: lista simples de IDs
+});

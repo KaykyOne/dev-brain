@@ -420,14 +420,19 @@ const FORM_BODY = /* html */ `
 
     <div class="field-row">
       <div class="field">
-        <label class="label" for="planModel">Modelo de planejamento</label>
-        <input class="input mono" id="planModel" list="modelList" autocomplete="off" spellcheck="false">
+        <label class="label" for="planModelSel">Modelo de planejamento</label>
+        <div class="model-pick">
+          <div class="select-wrap"><select class="select" id="planModelSel"></select><span data-icon="chevronDown"></span></div>
+          <input class="input mono" id="planModel" hidden placeholder="ID do modelo" autocomplete="off" spellcheck="false">
+        </div>
       </div>
       <div class="field">
-        <label class="label" for="execModel">Modelo de execução</label>
-        <input class="input mono" id="execModel" list="modelList" autocomplete="off" spellcheck="false">
+        <label class="label" for="execModelSel">Modelo de execução</label>
+        <div class="model-pick">
+          <div class="select-wrap"><select class="select" id="execModelSel"></select><span data-icon="chevronDown"></span></div>
+          <input class="input mono" id="execModel" hidden placeholder="ID do modelo" autocomplete="off" spellcheck="false">
+        </div>
       </div>
-      <datalist id="modelList"></datalist>
     </div>
 
     <label class="check-field">
@@ -495,18 +500,20 @@ const FORM_SCRIPT = /* js */ `
 
   let models = null, prevPrompt = null, refining = false;
   const modelDrafts = {};
-  ['planModel', 'execModel'].forEach((id) => $(id).addEventListener('input', () => {
-    modelDrafts[agent] = { plan: $('planModel').value, exec: $('execModel').value };
-  }));
+  const saveDraft = () => { modelDrafts[agent] = { plan: $('planModel').value, exec: $('execModel').value }; };
+  ['planModel', 'execModel'].forEach((id) => $(id).addEventListener('input', saveDraft));
+  const pickers = { planModel: modelPicker('planModel'), execModel: modelPicker('execModel') };
+  // Escolher no seletor também conta como "você mexeu": trocar de agente guarda e restaura a sua escolha.
+  pickers.planModel.onChange = saveDraft;
+  pickers.execModel.onChange = saveDraft;
   function applyModels() {
     if (!models) return;
     const m = models[agent];
-    $('modelList').innerHTML = m.suggestions.map((x) => '<option value="' + esc(x) + '">').join('');
+    pickers.planModel.setOptions(modelOptions(m));
+    pickers.execModel.setOptions(modelOptions(m));
     const draft = modelDrafts[agent] || m;
-    $('planModel').value = draft.plan || '';
-    $('execModel').value = draft.exec || '';
-    $('planModel').placeholder = 'padrão da CLI';
-    $('execModel').placeholder = 'padrão da CLI';
+    pickers.planModel.setValue(draft.plan || '');
+    pickers.execModel.setValue(draft.exec || '');
   }
   function setRefining(on) {
     refining = on;
@@ -708,6 +715,8 @@ const FORM_SCRIPT = /* js */ `
       updatePreview();
     } else if (data.type === 'repos') {
       repos = data.repos; fillBranches();
+    } else if (data.type === 'models') {
+      models = data.models; applyModels(); // a lista foi atualizada em segundo plano
     } else if (data.type === 'refined') {
       prevPrompt = $('prompt').value;
       $('prompt').value = data.text;
