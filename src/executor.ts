@@ -1,8 +1,9 @@
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { ModelCatalog } from './models';
 import { RunResult, TaskPatch, TaskRun } from './runner';
+import { UsageService } from './usage';
 import { RunnerSettings, Task } from './types';
 
 const TAIL_CHARS = 30_000;
@@ -29,32 +30,31 @@ export function readRunnerSettings(worktreeRoot: string): RunnerSettings {
   };
 }
 
-/** Lê o modelo padrão do Codex em ~/.codex/config.toml (para sugerir no formulário). */
-function codexConfigModel(): string | undefined {
-  try {
-    const text = fs.readFileSync(path.join(os.homedir(), '.codex', 'config.toml'), 'utf8');
-    return text.match(/^model\s*=\s*"([^"]+)"/m)?.[1];
-  } catch {
-    return undefined;
-  }
-}
+/** Catálogo de modelos (lido das CLIs, com cache) e consulta de uso (limites do plano). Um só para toda a extensão. */
+export const modelCatalog = new ModelCatalog(undefined, () => vscode.workspace.getConfiguration('agentTasks').get<string>('claude.command', 'claude'));
+export const usageService = new UsageService(() => {
+  const c = vscode.workspace.getConfiguration('agentTasks');
+  return { claude: c.get<string>('claude.command', 'claude'), codex: c.get<string>('codex.command', 'codex') };
+});
 
-/** Modelos padrão (planejamento/execução) e sugestões, por agente. */
+/** Modelos padrão (planejamento/execução) e a lista completa de opções, por agente. */
 export function modelConfig() {
   const c = vscode.workspace.getConfiguration('agentTasks');
-  const codexDefault = codexConfigModel();
-  const codexList = c.get<string[]>('codex.models', []);
+  const claude = modelCatalog.options('claude', c.get<string[]>('claude.models', []));
+  const codex = modelCatalog.options('codex', c.get<string[]>('codex.models', []));
   return {
     planFirst: c.get<boolean>('planFirst', false),
     claude: {
       plan: c.get<string>('claude.planModel', 'opus'),
       exec: c.get<string>('claude.execModel', ''),
-      suggestions: c.get<string[]>('claude.models', ['opus', 'sonnet', 'haiku']),
+      suggestions: claude.map((m) => m.id),
+      options: claude,
     },
     codex: {
       plan: c.get<string>('codex.planModel', ''),
       exec: c.get<string>('codex.execModel', ''),
-      suggestions: [...new Set([...(codexDefault ? [codexDefault] : []), ...codexList])],
+      suggestions: codex.map((m) => m.id),
+      options: codex,
     },
   };
 }
