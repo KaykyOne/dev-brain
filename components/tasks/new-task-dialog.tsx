@@ -17,9 +17,10 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { apiUrl } from "@/lib/api-url";
 import { cn } from "@/lib/utils";
-import { createTaskSchema, MODEL_SUGGESTIONS, type CreateTaskInput } from "@/lib/validations/task";
+import { createTaskSchema, type CreateTaskInput } from "@/lib/validations/task";
 
 import { AttachmentInput, type PendingFile } from "./attachment-input";
+import { ModelField } from "./model-field";
 
 export type TaskProject = { slug: string; name: string; defaultBranch: string; active: boolean };
 
@@ -65,7 +66,6 @@ export function NewTaskDialog({ projects, defaultProject }: { projects: TaskProj
   // ai: a IA cria a branch (vira branchMode "new" sem nome) · new: nome definido por você · existing: já existe.
   const [branchUi, setBranchUi] = useState<"ai" | "new" | "existing">("ai");
   const agent = useWatch({ control, name: "agent" }) ?? "claude";
-  const suggestions = MODEL_SUGGESTIONS[agent];
   const projectItems = Object.fromEntries(activeProjects.map((p) => [p.slug, p.name]));
   const { ref: promptFieldRef, ...promptField } = register("prompt");
 
@@ -237,33 +237,27 @@ export function NewTaskDialog({ projects, defaultProject }: { projects: TaskProj
             <div className="grid gap-3 sm:grid-cols-2">
               <Field data-invalid={!!errors.planModel}>
                 <FieldLabel htmlFor="task-plan-model">Modelo de planejamento</FieldLabel>
-                <Input
-                  id="task-plan-model"
-                  list="task-model-suggestions"
-                  placeholder="padrão da CLI"
-                  className="font-mono"
-                  aria-invalid={!!errors.planModel}
-                  {...register("planModel")}
+                <Controller
+                  control={control}
+                  name="planModel"
+                  render={({ field }) => <ModelField id="task-plan-model" agent={agent} value={field.value ?? ""} onChange={field.onChange} />}
                 />
                 <FieldError errors={[errors.planModel]} />
               </Field>
               <Field data-invalid={!!errors.execModel}>
                 <FieldLabel htmlFor="task-exec-model">Modelo de execução</FieldLabel>
-                <Input
-                  id="task-exec-model"
-                  list="task-model-suggestions"
-                  placeholder="padrão da CLI"
-                  className="font-mono"
-                  aria-invalid={!!errors.execModel}
-                  {...register("execModel")}
+                <Controller
+                  control={control}
+                  name="execModel"
+                  render={({ field }) => <ModelField id="task-exec-model" agent={agent} value={field.value ?? ""} onChange={field.onChange} />}
                 />
                 <FieldError errors={[errors.execModel]} />
               </Field>
-              <datalist id="task-model-suggestions">
-                {suggestions.map((model) => (
-                  <option key={model} value={model} />
-                ))}
-              </datalist>
+              {agent === "codex" && (
+                <FieldDescription className="sm:col-span-2">
+                  Para o Codex, escolha &ldquo;Outro&rdquo; e digite o ID. A extensão do VS Code lista todos os modelos do Codex da sua conta.
+                </FieldDescription>
+              )}
             </div>
 
             <Controller

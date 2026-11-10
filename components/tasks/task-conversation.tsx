@@ -1,18 +1,20 @@
 "use client";
 
-import { BotIcon, ClipboardListIcon, Loader2Icon, SendIcon, UserIcon } from "lucide-react";
-import { useState, useTransition } from "react";
+import { BotIcon, ClipboardListIcon, Loader2Icon, RepeatIcon, SendIcon, UserIcon } from "lucide-react";
+import { Fragment, useState, useTransition } from "react";
 import { toast } from "sonner";
 
 import { MarkdownPreview } from "@/components/markdown/markdown-preview";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
 import { formatDateTime } from "@/lib/format";
 import { sendTaskMessage } from "@/lib/tasks/actions";
 import type { TaskMessageView, TaskView } from "@/lib/tasks/service";
 import { cn } from "@/lib/utils";
-import { MODEL_SUGGESTIONS, TASK_AGENT_LABELS } from "@/lib/validations/task";
+import { TASK_AGENT_LABELS, TASK_AGENTS, type TaskAgentId } from "@/lib/validations/task";
+
+import { ModelField } from "./model-field";
 
 function Bubble({
   role,
@@ -51,25 +53,42 @@ function Bubble({
 export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () => void }) {
   const [text, setText] = useState("");
   const [model, setModel] = useState("");
+  // Executor escolhido para a próxima mensagem; nulo = o da tarefa. Trocar abre uma sessão nova no outro agente.
+  const [picked, setPicked] = useState<TaskAgentId | null>(null);
+  const [loadContext, setLoadContext] = useState(true);
   const [pending, startTransition] = useTransition();
 
   const agentName = TASK_AGENT_LABELS[task.agent];
   const messages: TaskMessageView[] = task.messages ?? [];
   // Tarefas antigas (antes da conversa ser guardada): mostra o resumo/erro como resposta.
   const legacy = messages.length === 0 && (task.summary || (task.error && task.status !== "done"));
-  const canFollowUp = task.hasSession && task.status !== "queued" && task.status !== "running";
+  const finished = task.status !== "queued" && task.status !== "running";
+  const agent = picked ?? task.agent;
+  const switching = agent !== task.agent;
+  const blocked = !switching && !task.hasSession;
+
+  function pickAgent(next: TaskAgentId) {
+    if (next === agent) return;
+    setPicked(next === task.agent ? null : next);
+    setModel(""); // os modelos são de cada agente
+    setLoadContext(true);
+  }
 
   function send() {
     const content = text.trim();
-    if (!content) return;
+    if (!content || blocked) return;
     startTransition(async () => {
-      const result = await sendTaskMessage(task.id, { content, model });
+      const result = await sendTaskMessage(task.id, { content, model, agent, loadContext: switching && loadContext });
       if (!result.ok) {
         toast.error(result.error);
         return;
       }
       setText("");
-      toast.success("Mensagem enviada", { description: task.runner ? `${task.runner} continua a conversa.` : undefined });
+      setPicked(null);
+      setModel("");
+      toast.success(switching ? `Enviado para o ${TASK_AGENT_LABELS[agent]}` : "Mensagem enviada", {
+        description: task.runner ? `${task.runner} continua a conversa.` : undefined,
+      });
       onSent();
     });
   }
@@ -81,30 +100,43 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
           <MarkdownPreview source={task.prompt} />
         </Bubble>
 
-        {messages.map((m) =>
-          m.role === "plan" ? (
-            <Bubble key={m.id} role="plan" title="Plano" meta={m.model ?? task.planModel ?? undefined}>
-              <details className="group rounded-lg border bg-muted/30">
-                <summary className="cursor-pointer px-3 py-2 text-sm text-muted-foreground select-none group-open:border-b">
-                  Ver o plano
-                </summary>
-                <MarkdownPreview source={m.content} className="p-3" />
-              </details>
-            </Bubble>
-          ) : (
-            <Bubble
-              key={m.id}
-              role={m.role}
-              title={m.role === "user" ? "Você" : agentName}
-              meta={[m.model, formatDateTime(m.createdAt)].filter(Boolean).join(" · ")}
-            >
-              <MarkdownPreview
-                source={m.content}
-                className={cn(m.role === "agent" && "rounded-lg border bg-muted/30 p-3", m.content.startsWith("Falhou:") && "border-destructive/30 text-destructive")}
-              />
-            </Bubble>
-          ),
-        )}
+        {messages.map((m, i) => {
+          const prev = messages.slice(0, i).reverse().find((x) => x.agent);
+          const switched = m.role === "user" && m.agent && prev?.agent && m.agent !== prev.agent;
+          const who = TASK_AGENT_LABELS[m.agent ?? task.agent];
+          return (
+            <Fragment key={m.id}>
+              {switched && (
+                <li role="separator" className="flex items-center gap-3 text-xs text-muted-foreground">
+                  <span className="h-px flex-1 bg-border" />
+                  <span className="inline-flex items-center gap-1.5">
+                    <RepeatIcon className="size-3" />
+                    Executor trocado: {TASK_AGENT_LABELS[prev!.agent!]} → {TASK_AGENT_LABELS[m.agent!]}
+                    {m.loadContext ? " · contexto carregado" : " · sem o contexto anterior"}
+                  </span>
+                  <span className="h-px flex-1 bg-border" />
+                </li>
+              )}
+              {m.role === "plan" ? (
+                <Bubble role="plan" title="Plano" meta={m.model ?? task.planModel ?? undefined}>
+                  <details className="group rounded-lg border bg-muted/30">
+                    <summary className="cursor-pointer px-3 py-2 text-sm text-muted-foreground select-none group-open:border-b">
+                      Ver o plano
+                    </summary>
+                    <MarkdownPreview source={m.content} className="p-3" />
+                  </details>
+                </Bubble>
+              ) : (
+                <Bubble role={m.role} title={m.role === "user" ? "Você" : who} meta={[m.model, formatDateTime(m.createdAt)].filter(Boolean).join(" · ")}>
+                  <MarkdownPreview
+                    source={m.content}
+                    className={cn(m.role === "agent" && "rounded-lg border bg-muted/30 p-3", m.content.startsWith("Falhou:") && "border-destructive/30 text-destructive")}
+                  />
+                </Bubble>
+              )}
+            </Fragment>
+          );
+        })}
 
         {legacy && (
           <Bubble role="agent" title={agentName}>
@@ -124,8 +156,16 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
         )}
       </ol>
 
-      {canFollowUp && (
+      {finished && (
         <div className="grid gap-2 rounded-xl border p-3">
+          {switching && (
+            <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed">
+              Trocar para o <b>{TASK_AGENT_LABELS[agent]}</b> abre uma <b>sessão nova</b>: ele não tem a memória da conversa com {agentName}.{" "}
+              {loadContext
+                ? "O contexto carregado leva o pedido, o plano, a conversa e o que já mudou no código."
+                : "Sem o contexto, ele só recebe a sua mensagem (o código já feito continua na branch)."}
+            </p>
+          )}
           <Textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
@@ -142,27 +182,43 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
             aria-label="Mensagem para o agente"
           />
           <div className="flex flex-wrap items-center gap-2">
-            <Input
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              list="followup-model-suggestions"
-              placeholder={task.execModel ? `modelo: ${task.execModel}` : "modelo: padrão"}
-              className="h-7 w-44 font-mono text-xs"
-              aria-label="Modelo para esta mensagem"
-            />
-            <datalist id="followup-model-suggestions">
-              {MODEL_SUGGESTIONS[task.agent].map((m) => (
-                <option key={m} value={m} />
+            <div role="radiogroup" aria-label="Executor desta mensagem" className="inline-flex gap-0.5 rounded-lg bg-muted p-0.5">
+              {TASK_AGENTS.map((a) => (
+                <Button
+                  key={a}
+                  type="button"
+                  size="xs"
+                  role="radio"
+                  aria-checked={a === agent}
+                  variant={a === agent ? "outline" : "ghost"}
+                  onClick={() => pickAgent(a)}
+                >
+                  {TASK_AGENT_LABELS[a]}
+                </Button>
               ))}
-            </datalist>
+            </div>
+            <ModelField agent={agent} value={model} onChange={setModel} compact ariaLabel="Modelo para esta mensagem" className="w-44" />
+            {switching && (
+              <label className="flex cursor-pointer items-center gap-2 text-xs">
+                <Checkbox checked={loadContext} onCheckedChange={(checked) => setLoadContext(checked === true)} />
+                Carregar contexto
+              </label>
+            )}
             <span className="text-xs text-muted-foreground">
-              Retoma a mesma sessão{task.runner ? ` em ${task.runner}` : ""}, na mesma branch.
+              {switching
+                ? `Sessão nova no ${TASK_AGENT_LABELS[agent]}${task.runner ? `, em ${task.runner}` : ""}, na mesma branch.`
+                : `Retoma a mesma sessão${task.runner ? ` em ${task.runner}` : ""}, na mesma branch.`}
             </span>
-            <Button size="sm" className="ml-auto" disabled={pending || !text.trim()} onClick={send}>
+            <Button size="sm" className="ml-auto" disabled={pending || blocked || !text.trim()} onClick={send}>
               {pending ? <Loader2Icon className="animate-spin" /> : <SendIcon />}
               Enviar
             </Button>
           </div>
+          {blocked && (
+            <p className="text-xs text-muted-foreground">
+              Esta execução não deixou sessão do agente para continuar. Troque de executor ou use &ldquo;Rodar de novo&rdquo;.
+            </p>
+          )}
         </div>
       )}
     </div>
