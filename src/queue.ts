@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { Execution, maxParallel, readRunnerSettings, saveAttachments } from './executor';
 import { notifyFinished } from './notify';
-import { ConnectionInfo, TaskQueueApi } from './queueApi';
+import { ConnectionInfo, FollowUpOptions, TaskQueueApi } from './queueApi';
 import { validateTaskEdit } from './taskEdit';
 import { NewTaskInput, Task, TaskEdit } from './types';
 
@@ -203,7 +203,7 @@ export class LocalTaskQueue implements TaskQueueApi {
     this.commit();
   }
 
-  async followUp(id: string, content: string, model?: string): Promise<void> {
+  async followUp(id: string, content: string, model?: string, opts: FollowUpOptions = {}): Promise<void> {
     const t = this.get(id);
     if (!t) {
       return;
@@ -211,13 +211,23 @@ export class LocalTaskQueue implements TaskQueueApi {
     if (t.status === 'queued' || t.status === 'running') {
       throw new Error('Aguarde a execução atual terminar.');
     }
-    if (!t.sessionId) {
-      throw new Error('Esta execução não deixou sessão para continuar. Use "Rodar de novo".');
+    // Trocar de executor abre uma sessão nova no outro agente (sessões não passam de uma CLI para a outra).
+    const switching = !!opts.agent && opts.agent !== t.agent;
+    if (!switching && !t.sessionId) {
+      throw new Error('Esta execução não deixou sessão para continuar. Troque de executor ou use "Rodar de novo".');
     }
     content = content.trim();
     if (!content || content.length > 50_000) throw new Error('A mensagem deve ter de 1 a 50 mil caracteres.');
-    t.messages = [...(t.messages ?? []), { role: 'user', content, at: Date.now(), model: model || undefined }];
-    Object.assign(t, { status: 'queued', followUp: { content, model }, isFollowUp: true, error: undefined, finishedAt: undefined, startedAt: undefined });
+    const loadContext = switching && !!opts.loadContext;
+    t.messages = [
+      ...(t.messages ?? []),
+      { role: 'user', content, at: Date.now(), model: model || undefined, agent: switching ? opts.agent : t.agent, loadContext: loadContext || undefined },
+    ];
+    if (switching) {
+      // Os modelos eram do agente anterior: valem os do novo (o escolhido agora, ou o padrão da CLI).
+      Object.assign(t, { agent: opts.agent, sessionId: undefined, hasSession: false, planModel: undefined, execModel: model || undefined });
+    }
+    Object.assign(t, { status: 'queued', followUp: { content, model, loadContext }, isFollowUp: true, error: undefined, finishedAt: undefined, startedAt: undefined });
     this.commit();
     this.pump();
   }
@@ -311,9 +321,9 @@ export class LocalTaskQueue implements TaskQueueApi {
       const turnModel = task.followUp ? task.followUp.model || task.execModel : task.execModel;
       const messages = [...(task.messages ?? [])];
       if (result.plan) {
-        messages.push({ role: 'plan', content: result.plan, at: Date.now(), model: task.planModel });
+        messages.push({ role: 'plan', content: result.plan, at: Date.now(), model: task.planModel, agent: task.agent });
       }
-      messages.push({ role: 'agent', content: agentReply(result), at: Date.now(), model: turnModel });
+      messages.push({ role: 'agent', content: agentReply(result), at: Date.now(), model: turnModel, agent: task.agent });
       task.messages = messages;
       task.followUp = undefined;
       task.isFollowUp = false;

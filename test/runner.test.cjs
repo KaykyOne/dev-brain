@@ -7,6 +7,7 @@ const { execFileSync } = require('node:child_process');
 const { TaskRun } = require('../out/runner');
 const { refineInstructions } = require('../out/refine');
 const { bringLocal, DirtyCopyError, ownedCopies, removeCopies, taskRepos } = require('../out/worktree');
+const { buildHandoffContext, settledMessages } = require('../out/handoff');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-tasks-test-'));
@@ -378,4 +379,65 @@ test('rodada sem alterações não troca a branch do seu checkout', async t => {
  assert.equal(second.syncNote, undefined);
  assert.equal(f.git('branch', '--show-current'), base); // não trouxe nada para o seu checkout
  assert.ok(f.calls().at(-1).cwd.startsWith(f.settings.worktreeRoot)); // rodou numa cópia recriada
+});
+
+// ---------- trocar o executor no meio da tarefa ----------
+
+/** Estado de uma tarefa que o Claude terminou e que agora vai para o Codex (sessões não passam de uma CLI para a outra). */
+async function switchedToCodex(t, { loadContext }) {
+ const f = fixture(t); f.task.agent = 'claude';
+ const first = await f.run(); assert.equal(first.ok, true, first.error);
+ f.task.status = 'done';
+ f.task.messages = [
+  { role: 'plan', content: 'Plano do Claude', at: 1, agent: 'claude' },
+  { role: 'agent', content: 'Criei o result.txt como pedido', at: 2, agent: 'claude' },
+  { role: 'user', content: 'Agora adicione testes', at: 3, agent: 'codex', loadContext }, // pedido pendente, enviado ao trocar
+ ];
+ f.task.plan = 'Plano do Claude';
+ Object.assign(f.task, { agent: 'codex', sessionId: undefined, planModel: undefined, execModel: 'gpt-novo', followUp: { content: 'Agora adicione testes', model: 'gpt-novo', loadContext } });
+ return f;
+}
+
+test('trocar o executor: o outro agente abre uma sessão nova no mesmo workspace, com o contexto carregado', async t => {
+ const f = await switchedToCodex(t, { loadContext: true });
+ const dir = f.task.cwd, before = f.calls().length;
+ const second = await f.run();
+ assert.equal(second.ok, true, second.error);
+ const call = f.calls().at(-1);
+ assert.equal(f.calls().length, before + 1); // uma execução, sem refazer plano nem primeira rodada
+ assert.ok(call.args.includes('exec') && !call.args.includes('resume')); // sessão NOVA, não retomada
+ assert.ok(call.args.includes('-m') && call.args.includes('gpt-novo'));
+ assert.equal(call.cwd, dir); // mesmo workspace e branch
+ assert.match(call.prompt, /## Pedido original/);
+ assert.ok(call.prompt.includes('Contexto original importante')); // a tarefa
+ assert.match(call.prompt, /Claude Code vinha executando/); // quem estava antes
+ assert.match(call.prompt, /Commits feitos na tarefa/); // o que já foi feito no código
+ assert.match(call.prompt, /result\.txt/);
+ assert.match(call.prompt, /Criei o result\.txt como pedido/); // a conversa até aqui
+ assert.match(call.prompt, /## Novo pedido\n\nAgora adicione testes/);
+ assert.equal(call.prompt.split('Agora adicione testes').length - 1, 1); // o pedido novo não se repete na conversa
+ assert.ok(second.sessionId); // a sessão nova fica guardada para as próximas continuações
+});
+
+test('trocar o executor sem carregar contexto: o novo agente só recebe o pedido novo', async t => {
+ const f = await switchedToCodex(t, { loadContext: false });
+ const second = await f.run();
+ assert.equal(second.ok, true, second.error);
+ const call = f.calls().at(-1);
+ assert.doesNotMatch(call.prompt, /## Pedido original/);
+ assert.doesNotMatch(call.prompt, /Commits feitos na tarefa/);
+ assert.match(call.prompt, /contexto anterior não foi carregado/);
+ assert.match(call.prompt, /Agora adicione testes/);
+});
+
+test('contexto: cabe no limite, mantém o pedido e descarta as mensagens mais antigas', async t => {
+ const f = fixture(t);
+ f.task.messages = Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'agent' : 'user', content: `mensagem ${i} ` + 'x'.repeat(3000), at: i, agent: 'claude' }));
+ const text = await buildHandoffContext(f.task, { maxChars: 12000 });
+ assert.ok(text.length <= 12000, String(text.length));
+ assert.ok(text.includes('Contexto original importante')); // o pedido original sempre vai
+ assert.ok(text.includes('mensagem 28') || text.includes('mensagem 27')); // as recentes ficam
+ assert.equal(text.includes('mensagem 0 '), false); // as antigas saem
+ assert.match(text, /mensagens mais antigas omitidas/);
+ assert.equal(settledMessages([{ role: 'agent', content: 'a' }, { role: 'user', content: 'u1' }, { role: 'user', content: 'u2' }]).length, 1);
 });

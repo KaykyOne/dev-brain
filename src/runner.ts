@@ -17,6 +17,7 @@ import {
 import { formatAgentError } from './agentError';
 import { AGENT_LABEL, RepoState, RunnerSettings, Task } from './types';
 import { findRepos, repoLabel } from './workspace';
+import { buildHandoffContext } from './handoff';
 import { bringLocal, isInside } from './worktree';
 
 export interface RunResult {
@@ -182,13 +183,18 @@ export class TaskRun {
         `[agent-tasks] ${new Date().toLocaleString()} — ${AGENT_LABEL[t.agent]}\n` +
           `[agent-tasks] Tarefa: ${t.title}\n`,
       );
-      const continuing = !!(t.sessionId && t.followUp);
+      // Continuação: volta ao mesmo workspace. Com sessão, retoma a conversa; sem (troca de executor), abre uma nova.
+      const continuing = !!t.followUp;
       let cwd: string;
       if (continuing) {
         const restored = await this.restoreWorkspace();
         cwd = restored.cwd;
         this.publishUnits({ cwd, worktreePath: restored.worktreePath });
-        this.log(`[agent-tasks] Continuando a conversa (sessão ${t.sessionId}).\n`);
+        this.log(
+          t.sessionId
+            ? `[agent-tasks] Continuando a conversa (sessão ${t.sessionId}).\n`
+            : `[agent-tasks] Nova sessão com ${AGENT_LABEL[t.agent]} no mesmo workspace${t.followUp?.loadContext ? ' (com o contexto da tarefa carregado)' : ''}.\n`,
+        );
       } else {
         const rels = await findRepos(t.repoRoot);
         if (!rels.length) {
@@ -249,7 +255,8 @@ export class TaskRun {
         this.log(`\n[agent-tasks] ===== Execução${t.execModel ? ` (${t.execModel})` : ''} =====\n`);
       }
 
-      const prompt = continuing ? this.buildFollowUpPrompt(cwd) : this.buildPrompt(cwd, plan);
+      const handoff = continuing && !t.sessionId && t.followUp?.loadContext ? await buildHandoffContext(t) : undefined;
+      const prompt = continuing ? this.buildFollowUpPrompt(cwd, handoff) : this.buildPrompt(cwd, plan);
       const outcome = await this.runAgent(cwd, prompt, {
         mode: 'exec',
         model: continuing ? t.followUp!.model || t.execModel : t.execModel,
@@ -445,16 +452,47 @@ export class TaskRun {
       .join('\n');
   }
 
-  private buildFollowUpPrompt(cwd: string): string {
+  private buildFollowUpPrompt(cwd: string, handoff?: string): string {
     const t = this.task;
+    const request = t.followUp!.content.trim();
+    if (t.sessionId) {
+      // Mesma sessão: o agente já tem o contexto.
+      return [
+        request,
+        '',
+        '---',
+        `(Continuação da mesma tarefa. Diretório: ${cwd}. Branch: ${t.branch}; continue nela. ` +
+          (this.settings.autoCommit ? 'O que ficar sem commit será commitado automaticamente. ' : '') +
+          'Termine com um resumo curto, em português, do que fez agora.)',
+      ].join('\n');
+    }
+    // Sessão nova (troca de executor): o prompt precisa se bastar.
+    const rules = [
+      this.multi
+        ? `- Workspace com ${this.units.length} repositórios git: ${this.units.map((u) => `${u.rel}/`).join(', ')}. Diretório de trabalho (pasta pai): ${cwd}`
+        : `- Diretório de trabalho: ${cwd}`,
+      `- Branch: ${t.branch ?? 'a atual'} — continue nela e não troque de branch.`,
+      this.settings.autoCommit
+        ? '- Você pode fazer commits. O que ficar sem commit ao final será commitado automaticamente.'
+        : '- Não faça commit: deixe as alterações no working tree para revisão.',
+      '- Não faça push nem abra PR.',
+      '- Você roda sem nenhum humano acompanhando: não faça perguntas, tome decisões razoáveis e registre-as no resumo.',
+      '- Termine com um resumo curto, em português, do que foi feito agora e do que ficou pendente.',
+    ];
     return [
-      t.followUp!.content.trim(),
+      this.settings.promptPreamble.trim(),
+      handoff ?? `# Tarefa: ${t.title}\n\n(O contexto anterior não foi carregado: o trabalho já feito está no repositório.)`,
+      '',
+      '## Novo pedido',
+      '',
+      request,
       '',
       '---',
-      `(Continuação da mesma tarefa. Diretório: ${cwd}. Branch: ${t.branch}; continue nela. ` +
-        (this.settings.autoCommit ? 'O que ficar sem commit será commitado automaticamente. ' : '') +
-        'Termine com um resumo curto, em português, do que fez agora.)',
-    ].join('\n');
+      'Contexto da execução (gerado pela extensão Agent Tasks):',
+      ...rules,
+    ]
+      .filter((l, i) => i > 0 || l)
+      .join('\n');
   }
 
   private attachmentLines(): string[] {

@@ -7,7 +7,7 @@ import { Execution, maxParallel, readRunnerSettings, safeFileName, uniqueName } 
 import { notifyFinished } from './notify';
 import { resolveProjects } from './projects';
 import { storageDirs } from './queue';
-import { ConnectionInfo, TaskQueueApi } from './queueApi';
+import { ConnectionInfo, FollowUpOptions, TaskQueueApi } from './queueApi';
 import { RunResult } from './runner';
 import { NewTaskInput, Task, TaskEdit } from './types';
 
@@ -235,7 +235,14 @@ export class RemoteTaskQueue implements TaskQueueApi {
       sessionId: rt.sessionId ?? undefined,
       hasSession: rt.hasSession,
       isFollowUp: rt.isFollowUp,
-      messages: rt.messages?.map((m) => ({ role: m.role, content: m.content, at: Date.parse(m.createdAt), model: m.model ?? undefined })),
+      messages: rt.messages?.map((m) => ({
+        role: m.role,
+        content: m.content,
+        at: Date.parse(m.createdAt),
+        model: m.model ?? undefined,
+        agent: m.agent ?? undefined,
+        loadContext: m.loadContext || undefined,
+      })),
     };
   }
 
@@ -269,14 +276,16 @@ export class RemoteTaskQueue implements TaskQueueApi {
 
   private async start(rt: RemoteTask): Promise<void> {
     const task = this.toTask(rt);
-    // Continuação: as mensagens do usuário depois da última resposta do agente.
-    if (rt.sessionId && rt.messages?.length) {
+    // Continuação: as mensagens do usuário depois da última resposta do agente. Sem sessão (troca de executor),
+    // a execução abre uma sessão nova no mesmo workspace, levando o contexto se o usuário pediu.
+    if (rt.messages?.length) {
       const lastAgent = rt.messages.map((m) => m.role).lastIndexOf('agent');
-      const pending = rt.messages.slice(lastAgent + 1).filter((m) => m.role === 'user');
+      const pending = lastAgent >= 0 ? rt.messages.slice(lastAgent + 1).filter((m) => m.role === 'user') : [];
       if (pending.length) {
         task.followUp = {
           content: pending.map((m) => m.content).join('\n\n'),
           model: pending[pending.length - 1].model ?? undefined,
+          loadContext: pending.some((m) => m.loadContext),
         };
       }
     }
@@ -436,8 +445,8 @@ export class RemoteTaskQueue implements TaskQueueApi {
     await this.refresh();
   }
 
-  async followUp(id: string, content: string, model?: string): Promise<void> {
-    await this.client.message(id, content, model ?? '');
+  async followUp(id: string, content: string, model?: string, opts: FollowUpOptions = {}): Promise<void> {
+    await this.client.message(id, content, model ?? '', opts);
     await this.refresh();
     this.pump();
   }

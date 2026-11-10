@@ -48,6 +48,10 @@ export interface TaskMessage {
   content: string;
   at: number;
   model?: string;
+  /** Agente da mensagem: quem respondeu, ou para quem o pedido foi (muda quando o executor é trocado). */
+  agent?: AgentId;
+  /** O usuário pediu para carregar o contexto (o que foi feito e a tarefa) ao trocar de executor. */
+  loadContext?: boolean;
 }
 
 export interface Task {
@@ -108,7 +112,7 @@ export interface Task {
   /** Na fila como continuação de conversa. */
   isFollowUp?: boolean;
   /** Continuação pendente: a próxima execução retoma a sessão com esta mensagem. */
-  followUp?: { content: string; model?: string };
+  followUp?: { content: string; model?: string; loadContext?: boolean };
 
   /** Resultado da sincronização com o checkout local na última rodada (aviso para o usuário). */
   syncNote?: string;

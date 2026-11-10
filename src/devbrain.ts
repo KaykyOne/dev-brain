@@ -36,7 +36,15 @@ export interface RemoteTask {
   // Só no detalhe (get, claim):
   plan?: string | null;
   sessionId?: string | null;
-  messages?: { id: string; role: 'user' | 'agent' | 'plan'; content: string; model: string | null; createdAt: string }[];
+  messages?: {
+    id: string;
+    role: 'user' | 'agent' | 'plan';
+    content: string;
+    model: string | null;
+    agent?: 'claude' | 'codex' | null;
+    loadContext?: boolean;
+    createdAt: string;
+  }[];
 }
 
 export interface RemoteProject {
@@ -185,8 +193,8 @@ export class DevBrainClient {
     return (await this.request<{ task: RemoteTask }>('GET', `/api/tasks/${id}`)).task;
   }
 
-  async message(id: string, content: string, model = ''): Promise<void> {
-    await this.request('POST', `/api/tasks/${id}/messages`, { content, model });
+  async message(id: string, content: string, model = '', opts: { agent?: string; loadContext?: boolean } = {}): Promise<void> {
+    await this.request('POST', `/api/tasks/${id}/messages`, { content, model, ...opts });
   }
 
   async claim(projects: string[], runner: string): Promise<RemoteTask | null> {

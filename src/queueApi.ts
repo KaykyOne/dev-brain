@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { NewTaskInput, Task, TaskEdit } from './types';
+import { AgentId, NewTaskInput, Task, TaskEdit } from './types';
 
 /** Estado da conexão com o DevBrain, exibido na barra lateral. */
 export interface ConnectionInfo {
@@ -9,6 +9,12 @@ export interface ConnectionInfo {
   message?: string;
   /** Projetos do DevBrain atendidos por esta janela (slug → repositório local). */
   projects?: { slug: string; repoRoot: string }[];
+}
+
+/** Opções de uma continuação: trocar o executor (nova sessão no outro agente) e levar o contexto junto. */
+export interface FollowUpOptions {
+  agent?: AgentId;
+  loadContext?: boolean;
 }
 
 /** Fila de tarefas: local (só nesta janela) ou sincronizada com o DevBrain. */
@@ -28,7 +34,7 @@ export interface TaskQueueApi extends vscode.Disposable {
   move(id: string, delta: -1 | 1): Promise<void>;
   clearFinished(): Promise<void>;
   /** Continua a conversa: a tarefa volta à fila e retoma a mesma sessão do agente. */
-  followUp(id: string, content: string, model?: string): Promise<void>;
+  followUp(id: string, content: string, model?: string, opts?: FollowUpOptions): Promise<void>;
   /** Versão completa da tarefa (com a conversa). */
   loadDetail(id: string): Promise<Task | undefined>;
   /** Atualiza onde a tarefa está nesta máquina (cópia apagada, branch trazida para o checkout local). */
