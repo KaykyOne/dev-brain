@@ -22,8 +22,9 @@ import {
 } from "@/lib/skills/queries";
 import { skillRepoPath } from "@/lib/skills/paths";
 import { slugify, SLUG_PATTERN } from "@/lib/slug";
-import { createTask, getTask, listTasks } from "@/lib/tasks/service";
-import { createTaskSchema, TASK_AGENTS } from "@/lib/validations/task";
+import { addFollowUp, createTask, editTask, getTask, listTasks, runTaskCommand } from "@/lib/tasks/service";
+import { requestPullRequests } from "@/lib/tasks/pull-requests";
+import { createTaskSchema, editTaskSchema, taskCommandSchema, taskMessageSchema, TASK_AGENTS } from "@/lib/validations/task";
 import { recordMcpUsage } from "@/lib/usage";
 
 import type { AgentContext } from "./auth";
@@ -60,7 +61,9 @@ const INSTRUCTIONS =
   "de toda ferramenta. Se o AGENTS.md não indicar o projeto, chame list_projects e pergunte ao usuário qual usar. " +
   "ANTES de alterar código, é OBRIGATÓRIO ler README.md, skills/ e 00-base.md (read_context_file) e registrar o que " +
   "aprender com write_context_file, que cria um commit local por gravação (push não existe). Só projetos ativos " +
-  "atendem as ferramentas; se um estiver desativado, avise o usuário para reativá-lo.";
+  "atendem as ferramentas; se um estiver desativado, avise o usuário para reativá-lo. " +
+  "Para tarefas de agentes use list_tasks e get_task para consultar, update_task para editar, " +
+  "task_command para cancelar/repetir/reordenar e send_task_message para continuar uma tarefa.";
 
 const projectArg = z
   .string()
@@ -69,9 +72,15 @@ const projectArg = z
   .max(100)
   .describe("Slug do projeto no DevBrain, indicado no AGENTS.md do projeto de código (ou em list_projects)");
 
+// Uma edição parcial não deve aplicar os defaults de criação aos modelos omitidos.
+const taskEdits = editTaskSchema.extend({
+  planModel: editTaskSchema.shape.planModel.removeDefault(),
+  execModel: editTaskSchema.shape.execModel.removeDefault(),
+}).partial();
+
 /** Cria um servidor MCP isolado por requisição. O projeto de cada ferramenta vem do argumento `project`. */
 export function createMcpServer(context: AgentContext) {
-  const server = new McpServer({ name: "devbrain", version: "0.3.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "devbrain", version: "0.4.0" }, { instructions: INSTRUCTIONS });
 
   /** Resolve o projeto da conta pelo slug. Desativado ou inexistente vira um erro que orienta o agente. */
   async function resolveProject(slug: string): Promise<{ project: Project } | { denied: CallToolResult }> {
@@ -477,20 +486,37 @@ export function createMcpServer(context: AgentContext) {
       annotations: { readOnlyHint: true },
     },
     withProject("list_tasks", async (project, { status, limit }) => {
-      const all = await listTasks(context.ownerId, { projects: [project.slug] });
+      const all = await listTasks(context.ownerId, { projects: [project.slug], status, limit: limit ?? 30 });
       const tasks = all
-        .filter((task) => !status || task.status === status)
-        .slice(0, limit ?? 30)
         .map((task) => ({
           id: task.id,
           title: task.title,
           agent: task.agent,
           status: task.status,
           branch: task.resultBranch ?? task.branch,
+          changedRepositories: task.changedRepositories,
           createdAt: task.createdAt,
           finishedAt: task.finishedAt,
         }));
       return json({ tasks });
+    }),
+  );
+
+  server.registerTool(
+    "request_task_pull_requests",
+    {
+      title: "Gerar PRs da tarefa",
+      description: "Somente quando o usuário pedir: solicita um PR por repositório alterado à extensão que executou a tarefa. " +
+        "Usa os textos preparados pelo agente e a conta configurada pelo usuário na extensão. " +
+        "Não altera contas nem autoriza push: a extensão pede confirmação ao usuário quando necessário. Consulte get_task para acompanhar.",
+      inputSchema: { project: projectArg, id: z.uuid() },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    withProject("request_task_pull_requests", async (project, { id }) => {
+      const task = await getTask(context.ownerId, id);
+      if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
+      const result = await requestPullRequests(context.ownerId, id);
+      return result.ok ? json({ job: result.data, message: "Pedido enviado à extensão. Confirmações de push aparecem no VS Code." }) : error(result.error);
     }),
   );
 
@@ -508,6 +534,66 @@ export function createMcpServer(context: AgentContext) {
 
       // Log bruto e id de sessão são detalhes do executor.
       return json({ ...task, logTail: undefined, sessionId: undefined });
+    }),
+  );
+
+  server.registerTool(
+    "update_task",
+    {
+      title: "Editar tarefa",
+      description: "Edita título, instruções, agente ou modelos de uma tarefa com falha ou cancelada. " +
+        "Preserva branch e anexos, e só altera os campos informados. Não executa: use task_command com retry depois de salvar.",
+      inputSchema: { project: projectArg, id: z.uuid(), ...taskEdits.shape },
+    },
+    withProject("update_task", async (project, args) => {
+      const { id } = args;
+      const changes = taskEdits.strip().parse(args);
+      const task = await getTask(context.ownerId, id);
+      if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
+      if (!Object.keys(changes).length) return error("Informe ao menos um campo para alterar.");
+      const parsed = editTaskSchema.safeParse({
+        title: task.title, prompt: task.prompt, agent: task.agent,
+        planModel: task.planModel ?? "", execModel: task.execModel ?? "", planFirst: task.planFirst,
+        ...changes,
+      });
+      if (!parsed.success) return error(z.prettifyError(parsed.error));
+      const result = await editTask(context.ownerId, id, parsed.data);
+      return result.ok ? json({ ok: true, id }) : error(result.error);
+    }),
+  );
+
+  server.registerTool(
+    "task_command",
+    {
+      title: "Alterar fila ou execução da tarefa",
+      description: "Cancela uma tarefa (cancel), roda de novo uma tarefa encerrada (retry), " +
+        "ou move uma tarefa na fila (up/down). Retry inicia uma sessão nova na branch em que o trabalho ficou.",
+      inputSchema: { project: projectArg, id: z.uuid(), ...taskCommandSchema.shape },
+    },
+    withProject("task_command", async (project, { id, command }) => {
+      const task = await getTask(context.ownerId, id);
+      if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
+      const result = await runTaskCommand(context.ownerId, id, command);
+      return result.ok ? json({ ok: true, id, command }) : error(result.error);
+    }),
+  );
+
+  server.registerTool(
+    "send_task_message",
+    {
+      title: "Continuar tarefa",
+      description: "Envia uma mensagem para continuar uma tarefa encerrada na mesma máquina e branch. " +
+        "Retoma a sessão do agente; com agent diferente, abre uma sessão nova e loadContext leva o contexto anterior.",
+      inputSchema: { project: projectArg, id: z.uuid(), ...taskMessageSchema.shape },
+    },
+    withProject("send_task_message", async (project, args) => {
+      const { id } = args;
+      const task = await getTask(context.ownerId, id);
+      if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
+      const parsed = taskMessageSchema.safeParse(args);
+      if (!parsed.success) return error(z.prettifyError(parsed.error));
+      const result = await addFollowUp(context.ownerId, id, parsed.data);
+      return result.ok ? json({ ok: true, id, status: "queued" }) : error(result.error);
     }),
   );
 

@@ -204,6 +204,10 @@ configuração vem do MCP que você já tem.
 | `propose_change` · `get_change` | Propõe uma alteração para revisão humana e consulta o estado dela |
 | `create_task` | Cadastra uma tarefa na fila de agentes (ex.: o Claude planeja e o Codex executa), só quando o usuário pede |
 | `list_tasks` · `get_task` | Lista as tarefas do projeto e consulta status, plano, resumo e conversa de uma delas |
+| `update_task` | Edita campos de uma tarefa com falha/cancelada, preservando os campos omitidos; não a executa |
+| `request_task_pull_requests` | Solicita à extensão um PR por repositório alterado; conta e aprovação de push ficam no VS Code |
+| `task_command` | Cancela, roda de novo ou reordena a tarefa (`cancel`, `retry`, `up`, `down`) |
+| `send_task_message` | Continua a tarefa na mesma máquina/branch, com opção de trocar de agente e carregar contexto |
 
 Todas, exceto `list_projects` e `create_project`, recebem `project` (o slug). Nunca há push: o repositório é local, e
 o conteúdo com cara de segredo é recusado.
@@ -237,6 +241,11 @@ A página **Tarefas** tem os filtros **Pendentes**, **Ativas** e **Concluídas**
 agente, modelos, "planejar antes", branch e anexos por arrastar, colar print ou escolher arquivo) e, no detalhe de cada
 tarefa, a conversa, o log ao vivo e as ações de cancelar, reordenar, editar, rodar de novo e excluir.
 
+O detalhe também mostra os **repositórios alterados pela IA**, com a branch de cada um. A extensão envia
+`changedRepositories: [{ path, branch? }]` no progresso e no resultado; os caminhos são relativos ao workspace.
+O registro acumula os repositórios alterados durante as continuações da tarefa. Tarefas de executores antigos
+mostram que a informação não foi enviada, em vez de indicar que nenhum repositório mudou.
+
 **Garantias do servidor**
 
 - O *claim* da próxima tarefa é atômico (`FOR UPDATE SKIP LOCKED`): duas máquinas nunca pegam a mesma.
@@ -267,8 +276,36 @@ do painel, e nesse caso as escritas só valem para a mesma origem.
 | `POST /api/tasks/:id/messages` | Continua a conversa: a tarefa volta à fila na máquina que a executou. Com `agent`, troca o executor (sessão nova); com `loadContext`, leva o contexto |
 | `GET /api/tasks/:id/attachments/:attachmentId` | Baixa um anexo |
 
-Tabelas: `agent_tasks`, `agent_task_attachments` e `agent_task_messages` (migrations `0013` a `0015`, aplicadas sozinhas
+Tabelas: `agent_tasks`, `agent_task_attachments` e `agent_task_messages` (migrations `0013` a `0017`, aplicadas sozinhas
 quando o servidor sobe).
+
+### Pull requests
+
+Ao concluir, o agente prepara título e descrição de um PR por repositório alterado, seguindo as skills e os templates
+locais. Os textos ficam disponíveis para revisão na conversa e no painel, sem assinatura adicionada pela extensão.
+Clique em **Gerar PRs** no VS Code ou no painel, ou peça ao MCP `request_task_pull_requests`.
+
+Na extensão, use **Agent Tasks: Escolher conta GitHub do projeto** para escolher uma conta autenticada no `gh`.
+A escolha fica no estado local do VS Code, por projeto e host; o MCP não pode alterá-la. Cada subprocesso usa a credencial
+escolhida sem executar `gh auth switch`, sem trocar o origin e sem mudar a configuração global do Git.
+
+Quem publica é a extensão da máquina original. Se a branch não existir no origin ou houver commits locais ainda não
+enviados, ela pede confirmação no VS Code antes de fazer push. O push não usa force. Só depois ela abre o PR, usando
+`--head` explícito para impedir push implícito pelo `gh`. O servidor continua sem executar GitHub CLI ou publicar código.
+
+Resultados são registrados por repositório. Uma falha preserva os PRs já criados; repetir consulta os PRs abertos antes
+de criar outro e atualiza o texto de um PR existente quando necessário. Se a branch mudou depois da preparação do texto,
+a publicação é bloqueada até o agente preparar uma versão atualizada. Pedidos feitos com a extensão fechada aguardam
+na máquina original e podem ser cancelados no painel. PRs já publicados não são apagados pelo cancelamento.
+
+### Atividade e duração
+
+O chat separa preparação, espera por repositórios, configuração, planejamento, execução, finalização e sincronização.
+Mostra comandos e ferramentas recentes, a última atividade e o tempo por etapa; o log bruto fica recolhido.
+O executor reaproveita a sessão de planejamento inclusive ao trocar o modelo de execução e evita reenviar o plano inteiro nessa
+transição. A preparação do texto de PR acontece na própria execução, sem uma sessão extra.
+
+As consultas auxiliares de modelos e limites de uso só iniciam quando você abre os formulários ou o menu de limites, respectivamente; abrir a fila ou o chat não inicia essas CLIs em paralelo com a tarefa.
 
 ### Usando
 

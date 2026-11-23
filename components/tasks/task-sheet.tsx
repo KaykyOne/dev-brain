@@ -11,7 +11,7 @@ import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { apiUrl } from "@/lib/api-url";
 import { formatDateTime } from "@/lib/format";
-import { removeTask, taskCommand } from "@/lib/tasks/actions";
+import { cancelTaskPullRequests, generateTaskPullRequests, removeTask, taskCommand } from "@/lib/tasks/actions";
 import type { TaskView } from "@/lib/tasks/service";
 
 import { AgentBadge, BranchBadge, formatBytes, STATUS_META, StatusIcon } from "./task-meta";
@@ -49,6 +49,7 @@ export function TaskSheet({
   const logRef = useRef<HTMLPreElement>(null);
 
   const status = task?.status;
+  const prStatus = task?.prRequest?.status;
   useEffect(() => {
     if (!taskId) return;
     let stopped = false;
@@ -61,13 +62,13 @@ export function TaskSheet({
       setFetched(full);
     };
     void load();
-    if (status !== "running" && status !== "queued") return () => void (stopped = true);
+    if (status !== "running" && status !== "queued" && prStatus !== "pending" && prStatus !== "processing") return () => void (stopped = true);
     const id = setInterval(load, 3000);
     return () => {
       stopped = true;
       clearInterval(id);
     };
-  }, [taskId, status, reload]);
+  }, [taskId, status, prStatus, reload]);
 
   useEffect(() => {
     const el = logRef.current;
@@ -120,6 +121,58 @@ export function TaskSheet({
             </SheetHeader>
 
             <div className="grid flex-1 content-start gap-6 overflow-y-auto p-4">
+              <Section title="Repositórios alterados pela IA">
+                {task.changedRepositories?.length ? (
+                  <ul className="grid gap-2 text-sm">
+                    {task.changedRepositories.map((repo) => (
+                      <li key={repo.path} className="grid gap-1 rounded-lg border p-2">
+                        <span className="break-all font-mono">{repo.path === "." ? task.projectName : repo.path}</span>
+                        {repo.branch && <span className="break-all text-xs text-muted-foreground">{repo.branch}</span>}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-sm text-muted-foreground">
+                    {task.changedRepositories == null ? "O executor ainda não informou os repositórios alterados." : "Nenhum repositório alterado até agora."}
+                  </p>
+                )}
+              </Section>
+
+              {task.activity && (
+                <Section title="Atividade">
+                  <p className="text-sm">{task.activity.detail}</p>
+                  <div className="flex flex-wrap gap-2">
+                    {task.activity.phases.filter(p => p.durationMs !== undefined).map((phase, i) => (
+                      <Badge key={i} variant="outline">{({ waiting: "Espera", preparing: "Preparação", setup: "Configuração", planning: "Planejamento", executing: "Execução", finalizing: "Finalização", syncing: "Sincronização", finished: "Encerrado" } as Record<string, string>)[phase.phase] ?? phase.phase}: {((phase.durationMs ?? 0) / 1000).toFixed(1)}s</Badge>
+                    ))}
+                  </div>
+                  <ul className="grid gap-1 text-xs text-muted-foreground">
+                    {task.activity.events.slice(-8).map((event, i) => <li key={i} className="break-words">{event.text}</li>)}
+                  </ul>
+                </Section>
+              )}
+
+              {!!task.pullRequests?.length && (
+                <Section title="Pull requests">
+                  {task.status === "done" && <Button variant="outline" disabled={pending || prStatus === "pending" || prStatus === "processing"}
+                    onClick={() => run(() => generateTaskPullRequests(task.id), "Pedido enviado à extensão da máquina que executou a tarefa")}>
+                    {prStatus === "pending" ? "Aguardando a extensão" : prStatus === "processing" ? "Gerando PRs…" : "Gerar PRs"}
+                  </Button>}
+                  {(prStatus === "pending" || prStatus === "processing") && <Button variant="ghost" disabled={pending}
+                    onClick={() => run(() => cancelTaskPullRequests(task.id), "Pedido cancelado. PRs já criados são preservados.")}>Cancelar pedido de PRs</Button>}
+                  <p className="text-xs text-muted-foreground">A conta do projeto e as confirmações de push são controladas pelo usuário no VS Code.</p>
+                  {task.prRequest?.error && <p className="text-sm text-destructive">{task.prRequest.error}</p>}
+                  {task.pullRequests.map(pr => (
+                    <div key={pr.path} className="grid gap-2 rounded-lg border p-3 text-sm">
+                      <span className="font-mono text-xs">{pr.path} · {pr.branch}</span>
+                      <details><summary className="cursor-pointer font-medium">{pr.title}</summary><pre className="mt-2 whitespace-pre-wrap text-xs">{pr.body}</pre></details>
+                      {pr.url && /^https:\/\//.test(pr.url) && <a href={pr.url} target="_blank" rel="noopener noreferrer" className="underline">Abrir PR{pr.account ? ` · ${pr.account}` : ""}</a>}
+                      {pr.error && <p className="text-xs text-destructive">{pr.error}</p>}
+                    </div>
+                  ))}
+                </Section>
+              )}
+
               <Section title="Conversa">
                 <TaskConversation
                   task={task}

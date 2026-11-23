@@ -18,6 +18,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 import { users } from "./auth";
+import type { ChangedRepository } from "@/lib/validations/task";
 
 const timestamps = {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -341,6 +342,11 @@ export const agentTasks = pgTable(
     runner: text("runner"),
     // Branch em que o trabalho ficou (pode ter sido renomeada pela IA).
     resultBranch: text("result_branch"),
+    // Nulo nas tarefas de executores antigos, que ainda não reportavam os repositórios.
+    changedRepositories: jsonb("changed_repositories").$type<ChangedRepository[]>(),
+    pullRequests: jsonb("pull_requests").$type<import("@/lib/validations/task").TaskPullRequest[]>(),
+    prRequest: jsonb("pr_request").$type<import("@/lib/validations/task").PullRequestJob>(),
+    activity: jsonb("activity").$type<import("@/lib/validations/task").ExecutionActivity>(),
     summary: text("summary"),
     error: text("error"),
     // Fim do log da execução, enviado pela extensão durante e ao final.

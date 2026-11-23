@@ -53,7 +53,8 @@ Sem alterações locais, nenhuma release é criada.
 | Sintoma | Causa provável / solução |
 | --- | --- |
 | `Permission denied` ao copiar a release | Um container gravou como root numa pasta. Acrescente o nome dela em `persistentPaths`. |
-| Health check falha após deploy | Veja `autodeploy logs`; confira a URL/porta em `health.url` (é testada **dentro da VPS**). |
+| Health check falha com o container saudável | `health.url` é testada **no host da VPS**: use a porta publicada (`APP_PORT`, não a porta interna do container) e o prefixo de `APP_URL`. Neste projeto: `http://127.0.0.1:3221/ai/login`. |
+| Health check falha após deploy | Veja `autodeploy logs` e `autodeploy status`. Use `health.timeoutSeconds` para limitar cada tentativa; `health.timeout` e `health.interval` definem a quantidade de tentativas. |
 | `Chave SSH não encontrada` | Defina `privateKey` no config ou no servidor salvo, ou crie `~/.ssh/id_ed25519`. |
 | `Chave desconhecida "..."` no início | Typo no `deploy.config.json`; a mensagem sugere o nome certo. |
 | Variável faltando no Docker | O deploy valida `docker.requiredEnv` contra o `.env` da VPS antes de ativar a release. |

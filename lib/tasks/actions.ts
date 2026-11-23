@@ -6,6 +6,8 @@ import { fail, type ActionResult } from "@/lib/action-result";
 import { getCurrentUser } from "@/lib/auth/dal";
 import { editTaskSchema, taskCommandSchema, taskMessageSchema } from "@/lib/validations/task";
 
+import { cancelPullRequestJob, requestPullRequests } from "./pull-requests";
+
 import { addFollowUp, clearFinishedTasks, deleteTask, editTask, runTaskCommand } from "./service";
 
 const idSchema = z.uuid();
@@ -43,4 +45,18 @@ export async function saveTaskEdits(id: string, input: unknown): Promise<ActionR
   const parsed = editTaskSchema.safeParse(input);
   if (!parsed.success) return fail(parsed.error.issues[0]?.message ?? "Dados inválidos");
   return editTask(user.id, id, parsed.data);
+}
+
+export async function generateTaskPullRequests(id: string): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!idSchema.safeParse(id).success) return fail("Tarefa não encontrada");
+  const result = await requestPullRequests(user.id, id);
+  return result.ok ? { ok: true, data: undefined } : result;
+}
+
+export async function cancelTaskPullRequests(id: string): Promise<ActionResult> {
+  const user = await getCurrentUser();
+  if (!idSchema.safeParse(id).success) return fail("Tarefa não encontrada");
+  await cancelPullRequestJob(user.id, id);
+  return { ok: true, data: undefined };
 }

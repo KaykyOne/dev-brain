@@ -129,6 +129,34 @@ export function sanitizeFileName(name: string): string {
 }
 
 /** Atualização enviada pelo executor (extensão) durante e ao final da tarefa. */
+export const changedRepositorySchema = z.object({
+  path: z.string().trim().min(1).max(500),
+  branch: branchName.optional(),
+});
+export type ChangedRepository = z.infer<typeof changedRepositorySchema>;
+
+export const pullRequestSchema = z.object({
+  path: z.string().trim().min(1).max(500),
+  branch: branchName.refine(Boolean, "Informe a branch"),
+  base: branchName.optional(),
+  title: z.string().trim().min(1).max(200),
+  body: z.string().trim().min(1).max(50_000),
+  headSha: z.string().regex(/^[a-f0-9]{40,64}$/),
+  url: z.url().refine((v) => new URL(v).protocol === "https:").optional(),
+  account: z.string().max(100).optional(),
+  error: z.string().max(2000).optional(),
+});
+export type TaskPullRequest = z.infer<typeof pullRequestSchema>;
+export type PullRequestJob = { id: string; status: "pending" | "processing" | "done" | "failed" | "cancelled"; updatedAt: string; workerId?: string; error?: string };
+export const executionActivitySchema = z.object({
+  phase: z.enum(["waiting", "preparing", "setup", "planning", "executing", "finalizing", "syncing", "finished"]),
+  detail: z.string().max(500),
+  updatedAt: z.number(),
+  phases: z.array(z.object({ phase: z.string().max(30), startedAt: z.number(), durationMs: z.number().nonnegative().optional() })).max(30),
+  events: z.array(z.object({ at: z.number(), kind: z.enum(["message", "tool", "error"]), text: z.string().max(1000) })).max(40),
+});
+export type ExecutionActivity = z.infer<typeof executionActivitySchema>;
+
 export const taskProgressSchema = z.object({
   runner: z.string().trim().min(1).max(100),
   status: z.enum(["running", "done", "failed", "cancelled"]),
@@ -139,6 +167,9 @@ export const taskProgressSchema = z.object({
   committed: z.boolean().optional(),
   sessionId: z.string().trim().max(200).optional(),
   plan: z.string().max(50_000).optional(),
+  changedRepositories: z.array(changedRepositorySchema).max(200).optional(),
+  pullRequests: z.array(pullRequestSchema).max(200).optional(),
+  activity: executionActivitySchema.optional(),
 });
 
 export type TaskProgress = z.infer<typeof taskProgressSchema>;

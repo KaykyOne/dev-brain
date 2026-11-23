@@ -8,9 +8,27 @@ import {
   sanitizeFileName,
   TASK_ATTACHMENT_LIMITS,
   taskMessageSchema,
+  taskProgressSchema,
 } from "./task";
 
 const base = { project: "loja", title: "Paginar pedidos", prompt: "Adicionar paginação" };
+
+describe("repositórios alterados no progresso", () => {
+  const progress = { runner: "notebook", status: "done" };
+  it("mantém compatibilidade com executores antigos e distingue lista vazia", () => {
+    expect(taskProgressSchema.parse(progress).changedRepositories).toBeUndefined();
+    expect(taskProgressSchema.parse({ ...progress, changedRepositories: [] }).changedRepositories).toEqual([]);
+  });
+  it("aceita múltiplos repositórios com branches próprias", () => {
+    const repos = [{ path: "api", branch: "feat/api" }, { path: "front", branch: "feat/front" }];
+    expect(taskProgressSchema.parse({ ...progress, changedRepositories: repos }).changedRepositories).toEqual(repos);
+  });
+  it("recusa caminho vazio, branch inválida e listas grandes", () => {
+    for (const repos of [[{ path: " " }], [{ path: "api", branch: "../bad" }], Array.from({ length: 201 }, () => ({ path: "api" }))]) {
+      expect(taskProgressSchema.safeParse({ ...progress, changedRepositories: repos }).success).toBe(false);
+    }
+  });
+});
 
 describe("createTaskSchema", () => {
   it("aplica os padrões: Claude, branch nova com nome escolhido pela IA", () => {
