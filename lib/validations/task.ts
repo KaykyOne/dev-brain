@@ -142,12 +142,13 @@ export const pullRequestSchema = z.object({
   title: z.string().trim().min(1).max(200),
   body: z.string().trim().min(1).max(50_000),
   headSha: z.string().regex(/^[a-f0-9]{40,64}$/),
+  publishedHeadSha: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
   url: z.url().refine((v) => new URL(v).protocol === "https:").optional(),
   account: z.string().max(100).optional(),
   error: z.string().max(2000).optional(),
 });
 export type TaskPullRequest = z.infer<typeof pullRequestSchema>;
-export type PullRequestJob = { id: string; status: "pending" | "processing" | "done" | "failed" | "cancelled"; updatedAt: string; workerId?: string; error?: string };
+export type PullRequestJob = { id: string; status: "pending" | "processing" | "done" | "failed" | "cancelled"; updatedAt: string; workerId?: string; repository?: string; error?: string };
 export const executionActivitySchema = z.object({
   phase: z.enum(["waiting", "preparing", "setup", "planning", "executing", "finalizing", "syncing", "finished"]),
   detail: z.string().max(500),

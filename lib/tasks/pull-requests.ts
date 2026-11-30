@@ -1,5 +1,6 @@
 import "server-only";
 
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
@@ -8,7 +9,7 @@ import { fail, type ActionResult } from "@/lib/action-result";
 import type { PullRequestJob, TaskPullRequest } from "@/lib/validations/task";
 
 /** O servidor só coordena. Conta e confirmação de push pertencem à extensão local. */
-export async function requestPullRequests(ownerId: string, id: string): Promise<ActionResult<PullRequestJob>> {
+export async function requestPullRequests(ownerId: string, id: string, repository?: string): Promise<ActionResult<PullRequestJob>> {
   return db.transaction(async (tx) => {
     const [task] = await tx.select().from(agentTasks)
       .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId))).limit(1).for("update");
@@ -16,10 +17,14 @@ export async function requestPullRequests(ownerId: string, id: string): Promise<
     if (task.status !== "done") return fail("Aguarde a conclusão da tarefa");
     if (!task.runner) return fail("A tarefa não tem executor local registrado");
     if (!task.pullRequests?.length) return fail("O executor ainda não preparou os textos dos PRs. Continue a tarefa pedindo os textos dos PRs.");
+    if (repository && !task.pullRequests.some(pr => pr.path === repository)) return fail("Repositório não encontrado nesta tarefa");
     const missing = (task.changedRepositories ?? []).filter(repo => repo.branch && !task.pullRequests?.some(pr => pr.path === repo.path && pr.branch === repo.branch));
     if (missing.length) return fail(`Falta o texto de PR para: ${missing.map(repo => repo.path).join(", ")}. Peça ao agente para prepará-lo na conversa.`);
-    if (task.prRequest?.status === "pending" || task.prRequest?.status === "processing") return { ok: true, data: task.prRequest };
-    const job: PullRequestJob = { id: randomUUID(), status: "pending", updatedAt: new Date().toISOString() };
+    if (task.prRequest?.status === "pending" || task.prRequest?.status === "processing") {
+      if (task.prRequest.repository !== repository) return fail("Já existe um pedido de PR em andamento para esta tarefa");
+      return { ok: true, data: task.prRequest };
+    }
+    const job: PullRequestJob = { id: randomUUID(), status: "pending", updatedAt: new Date().toISOString(), ...(repository ? { repository } : {}) };
     await tx.update(agentTasks).set({ prRequest: job }).where(eq(agentTasks.id, id));
     return { ok: true, data: job };
   });
@@ -59,7 +64,10 @@ export async function updatePullRequestJob(ownerId: string, id: string, input: P
       if (input.pullRequests.length !== task.pullRequests?.length || input.pullRequests.some((pr, i) => {
         const original = task.pullRequests![i];
         return pr.path !== original.path || pr.branch !== original.branch || pr.headSha !== original.headSha
-          || pr.title !== original.title || pr.body !== original.body || pr.base !== original.base;
+          || pr.title !== original.title || pr.body !== original.body
+          // O destino é escolhido pelo usuário na extensão. PRs publicados mantêm o destino registrado.
+          || (!!original.url && pr.base !== original.base)
+          || (!!job.repository && original.path !== job.repository && !isDeepStrictEqual(pr, original));
       })) return false;
     }
     const status = input.action === "complete" ? (input.error ? "failed" : "done")

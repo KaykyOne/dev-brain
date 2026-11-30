@@ -62,3 +62,37 @@ describe("pedidos de PR", () => {
     expect((await requestPullRequests("owner", "task")).ok).toBe(true);
   });
 });
+
+it("nova tentativa depois de falha cria outro pedido sem apagar os textos", async () => {
+  fixture.task!.prRequest = { id: "failed-job", status: "failed", updatedAt: new Date().toISOString(), error: "Destino inválido" };
+  const result = await requestPullRequests("owner", "task");
+  expect(result.ok).toBe(true);
+  if (result.ok) expect(result.data.id).not.toBe("failed-job");
+  expect(fixture.task!.pullRequests).toEqual([pr]);
+  expect(fixture.task!.prRequest).toMatchObject({ status: "pending" });
+});
+it("salva o destino escolhido antes de publicar e permite corrigi-lo após erro", async () => {
+  fixture.task!.prRequest = { id: "job", status: "processing", workerId: "worker", updatedAt: new Date().toISOString() };
+  expect(await updatePullRequestJob("owner", "task", { ...input, action: "heartbeat", pullRequests: [{ ...pr, base: "release/next", error: "Falhou" }] })).toBe(true);
+  expect(await updatePullRequestJob("owner", "task", { ...input, action: "heartbeat", pullRequests: [{ ...pr, base: "main" }] })).toBe(true);
+  expect(fixture.task!.pullRequests).toEqual([{ ...pr, base: "main" }]);
+});
+it("não permite trocar o destino de um PR já publicado", async () => {
+  const published = { ...pr, base: "main", url: "https://github.com/team/api/pull/1" };
+  fixture.task!.pullRequests = [published];
+  fixture.task!.prRequest = { id: "job", status: "processing", workerId: "worker", updatedAt: new Date().toISOString() };
+  expect(await updatePullRequestJob("owner", "task", { ...input, action: "heartbeat", pullRequests: [{ ...published, base: "other" }] })).toBe(false);
+});
+it("pedido por repositório rejeita outro caminho e preserva os demais resultados", async () => {
+  const other = { ...pr, path: "web", url: "https://github.com/team/web/pull/1" };
+  fixture.task!.pullRequests = [pr, other];
+  expect((await requestPullRequests("owner", "task", "missing")).ok).toBe(false);
+  const requested = await requestPullRequests("owner", "task", "api");
+  expect(requested.ok).toBe(true);
+  if (!requested.ok) return;
+  expect(requested.data.repository).toBe("api");
+  const scoped = { ...input, requestId: requested.data.id };
+  expect(await updatePullRequestJob("owner", "task", scoped)).toBe(true);
+  expect(await updatePullRequestJob("owner", "task", { ...scoped, action: "heartbeat", pullRequests: [{ ...pr, base: "main" }, { ...other, error: "alterado" }] })).toBe(false);
+  expect(await updatePullRequestJob("owner", "task", { ...scoped, action: "heartbeat", pullRequests: [{ ...pr, base: "main" }, { ...other }] })).toBe(true);
+});

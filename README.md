@@ -293,6 +293,10 @@ Quem publica é a extensão da máquina original. Se a branch não existir no or
 enviados, ela pede confirmação no VS Code antes de fazer push. O push não usa force. Só depois ela abre o PR, usando
 `--head` explícito para impedir push implícito pelo `gh`. O servidor continua sem executar GitHub CLI ou publicar código.
 
+Antes da publicação, a extensão pede ao usuário a branch de destino de cada PR novo, listando somente branches que
+existem no GitHub. Valida os commits a incluir e permite escolher outro destino ao tentar novamente depois de um erro.
+O chat oferece um botão de nova tentativa por repositório, preservando os PRs já publicados e os textos preparados.
+
 Resultados são registrados por repositório. Uma falha preserva os PRs já criados; repetir consulta os PRs abertos antes
 de criar outro e atualiza o texto de um PR existente quando necessário. Se a branch mudou depois da preparação do texto,
 a publicação é bloqueada até o agente preparar uma versão atualizada. Pedidos feitos com a extensão fechada aguardam
