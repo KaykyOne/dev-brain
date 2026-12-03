@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import Link from "next/link";
 
+import { WorkspaceExplorer } from "@/components/projects/workspace-explorer";
 import { ProjectActiveToggle } from "@/components/projects/project-active-toggle";
 import { DeleteProjectDialog } from "@/components/projects/delete-project-dialog";
 import { CommitList } from "@/components/projects/commit-list";
@@ -23,18 +24,25 @@ import { getProjectDetail, listProjects, listProposals } from "@/lib/projects/qu
 import { getCommitHistory, getRepoInfo } from "@/lib/projects/repo-info";
 import { countProjectSkills, listLibrarySkills, listLinkedLibrarySkills, listProjectSkills, listUniversalSkills } from "@/lib/skills/queries";
 
+import { githubProjectBindings } from "@/lib/vps-agents/github";
+import { githubBindingIssue } from "@/lib/vps-agents/projects";
+import { getVpsWorkerStatus, isVpsWorkerOwner } from "@/lib/vps-agents/worker";
+import { workspaceFileList } from "@/lib/vps-agents/workspace-files";
+
 export async function generateMetadata({ params }: PageProps<"/projects/[slug]">): Promise<Metadata> {
   const { slug } = await params;
   return { title: slug };
 }
 
-const TABS = ["overview", "files", "commits", "skills", "changes", "settings"];
+const TABS = ["overview", "explorer", "files", "commits", "skills", "changes", "settings"];
 
 export default async function ProjectPage({ params, searchParams }: PageProps<"/projects/[slug]">) {
   const { slug } = await params;
   const { tab } = await searchParams;
   const user = await getCurrentUser();
   const { project, pendingCount } = await getProjectDetail(user.id, slug);
+  const showExplorer = isVpsWorkerOwner(user.email);
+  const validTab = typeof tab === "string" && TABS.includes(tab) && (tab !== "explorer" || showExplorer);
   // Caminho crítico: só o que a aba aberta por padrão precisa. Skills e propostas carregam em streaming.
   const [repo, history, skillCounts] = await Promise.all([
     getRepoInfo(project),
@@ -64,11 +72,12 @@ export default async function ProjectPage({ params, searchParams }: PageProps<"/
         {project.description && <p className="max-w-2xl text-sm text-muted-foreground">{project.description}</p>}
       </div>
 
-      <Tabs defaultValue={typeof tab === "string" && TABS.includes(tab) ? tab : "overview"}>
+      <Tabs defaultValue={validTab ? tab : "overview"}>
         {/* Rolagem horizontal: 7 abas não cabem em telas estreitas. */}
         <div className="-mx-4 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0">
           <TabsList className="w-max">
             <TabsTrigger value="overview">Visão geral</TabsTrigger>
+            {showExplorer && <TabsTrigger value="explorer">Explorador</TabsTrigger>}
             <TabsTrigger value="files">Arquivos</TabsTrigger>
             <TabsTrigger value="commits">Commits{repo ? ` (${repo.commits})` : ""}</TabsTrigger>
             <TabsTrigger value="skills">Skills</TabsTrigger>
@@ -98,6 +107,13 @@ export default async function ProjectPage({ params, searchParams }: PageProps<"/
           </div>
         </TabsContent>
 
+        {showExplorer && (
+          <TabsContent value="explorer" className="pt-4">
+            <Suspense fallback={<TabFallback />}>
+              <ExplorerTab ownerId={user.id} projectId={project.id} slug={project.slug} />
+            </Suspense>
+          </TabsContent>
+        )}
         <TabsContent value="files" className="pt-4">
           <RepoFiles slug={project.slug} files={repo?.files ?? []} />
         </TabsContent>
@@ -116,6 +132,7 @@ export default async function ProjectPage({ params, searchParams }: PageProps<"/
         </TabsContent>
 
         <TabsContent value="settings" className="space-y-8 pt-4">
+          <Link href={`/settings/github?project=${project.slug}`} className="text-sm font-medium underline underline-offset-4">Gerenciar espaço de trabalho dos agentes</Link>
           <ProjectForm
             project={{
               id: project.id,
@@ -239,4 +256,17 @@ async function ChangesTab({ projectId, slug }: { projectId: string; slug: string
   );
 
   return <ProposalTable proposals={proposals} currentContents={currentContents} />;
+}
+
+async function ExplorerTab({ ownerId, projectId, slug }: { ownerId: string; projectId: string; slug: string }) {
+  const [bindings, files, worker] = await Promise.all([
+    githubProjectBindings(ownerId, true), workspaceFileList(projectId), getVpsWorkerStatus(ownerId),
+  ]);
+  const repos = bindings.filter((binding) => binding.projectId === projectId).map((binding) => ({
+    id: binding.id, folder: binding.folder, repository: binding.repository, branch: binding.branch,
+    issue: githubBindingIssue(binding),
+  }));
+  const workerIssue = !worker.online ? "O executor da VPS está offline."
+    : !worker.projectWork ? "Atualize o executor da VPS para abrir os arquivos dos repositórios." : null;
+  return <WorkspaceExplorer projectId={projectId} slug={slug} repos={repos} files={files.map(({ path }) => path)} workerIssue={workerIssue} />;
 }

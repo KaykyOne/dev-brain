@@ -12,6 +12,8 @@ import { formatDateTime } from "@/lib/format";
 import { sendTaskMessage } from "@/lib/tasks/actions";
 import type { TaskMessageView, TaskView } from "@/lib/tasks/service";
 import { cn } from "@/lib/utils";
+import { resolveVpsCodexModel } from "@/vps-agents/model-policy.mjs";
+import { sendVpsTaskMessage } from "@/lib/vps-agents/actions";
 import { TASK_AGENT_LABELS, TASK_AGENTS, type TaskAgentId } from "@/lib/validations/task";
 
 import { ModelField } from "./model-field";
@@ -50,7 +52,13 @@ function Bubble({
 }
 
 /** Conversa da tarefa: pedido, plano, respostas do agente e continuações; com caixa para continuar. */
-export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () => void }) {
+export function TaskConversation({ task, onSent, vps, readOnly, hidePrompt }: {
+  task: TaskView;
+  onSent: () => void;
+  vps?: { sessionId?: string; issue?: string; connected: Record<TaskAgentId, boolean> };
+  readOnly?: boolean;
+  hidePrompt?: boolean;
+}) {
   const [text, setText] = useState("");
   const [model, setModel] = useState("");
   // Executor escolhido para a próxima mensagem; nulo = o da tarefa. Trocar abre uma sessão nova no outro agente.
@@ -61,11 +69,17 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
   const agentName = TASK_AGENT_LABELS[task.agent];
   const messages: TaskMessageView[] = task.messages ?? [];
   // Tarefas antigas (antes da conversa ser guardada): mostra o resumo/erro como resposta.
-  const legacy = messages.length === 0 && (task.summary || (task.error && task.status !== "done"));
+  const legacy = !hidePrompt && messages.length === 0 && (task.summary || task.error);
+  const unreportedError = !readOnly && vps && task.status === "failed" && task.error &&
+    (messages.length === 0 || messages.at(-1)?.role === "user");
   const finished = task.status !== "queued" && task.status !== "running";
   const agent = picked ?? task.agent;
   const switching = agent !== task.agent;
-  const blocked = !switching && !task.hasSession;
+  const issue = vps
+    ? vps.issue ?? (!vps.connected[agent] ? "Conecte o agente selecionado na aba Conexões." : undefined)
+    : !switching && !task.hasSession
+      ? "Esta execução não deixou sessão do agente para continuar. Troque de executor ou use Rodar de novo."
+      : undefined;
 
   function pickAgent(next: TaskAgentId) {
     if (next === agent) return;
@@ -76,9 +90,11 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
 
   function send() {
     const content = text.trim();
-    if (!content || blocked) return;
+    if (!content || issue || pending) return;
     startTransition(async () => {
-      const result = await sendTaskMessage(task.id, { content, model, agent, loadContext: switching && loadContext });
+      const result = vps
+        ? await sendVpsTaskMessage(task.id, { content, model, agent, sessionId: vps.sessionId })
+        : await sendTaskMessage(task.id, { content, model, agent, loadContext: switching && loadContext });
       if (!result.ok) {
         toast.error(result.error);
         return;
@@ -87,7 +103,7 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
       setPicked(null);
       setModel("");
       toast.success(switching ? `Enviado para o ${TASK_AGENT_LABELS[agent]}` : "Mensagem enviada", {
-        description: task.runner ? `${task.runner} continua a conversa.` : undefined,
+        description: !vps && task.runner ? `${task.runner} continua a conversa.` : undefined,
       });
       onSent();
     });
@@ -96,12 +112,12 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
   return (
     <div className="grid gap-4">
       <ol className="grid gap-4">
-        <Bubble role="user" title="Você" meta={formatDateTime(task.createdAt)}>
+        {!hidePrompt && <Bubble role="user" title="Você" meta={formatDateTime(task.createdAt)}>
           <MarkdownPreview source={task.prompt} />
-        </Bubble>
+        </Bubble>}
 
         {messages.map((m, i) => {
-          const prev = messages.slice(0, i).reverse().find((x) => x.agent);
+          const prev = vps ? undefined : messages.slice(0, i).reverse().find((x) => x.agent);
           const switched = m.role === "user" && m.agent && prev?.agent && m.agent !== prev.agent;
           const who = TASK_AGENT_LABELS[m.agent ?? task.agent];
           return (
@@ -144,19 +160,25 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
           </Bubble>
         )}
 
-        {(task.status === "running" || task.isFollowUp) && (
+        {unreportedError && !legacy && (
+          <Bubble role="agent" title={agentName}>
+            <MarkdownPreview source={task.error ?? ""} className="rounded-lg border border-destructive/30 p-3 text-destructive" />
+          </Bubble>
+        )}
+
+        {!readOnly && (task.status === "running" || task.isFollowUp) && (
           <Bubble role="agent" title={agentName}>
             <p className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2Icon className="size-4 animate-spin" />
               {task.status === "running"
-                ? `Trabalhando${task.runner ? ` em ${task.runner}` : ""}…`
-                : `Na fila: ${task.runner ?? "a mesma máquina"} continua quando estiver com o projeto aberto.`}
+                ? `Trabalhando${!vps && task.runner ? ` em ${task.runner}` : ""}…`
+                : vps ? "Continuação na fila da VPS." : `Na fila: ${task.runner ?? "a mesma máquina"} continua quando estiver com o projeto aberto.`}
             </p>
           </Bubble>
         )}
       </ol>
 
-      {finished && (
+      {finished && !readOnly && (
         <div className="grid gap-2 rounded-xl border p-3">
           {switching && (
             <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed">
@@ -182,7 +204,7 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
             aria-label="Mensagem para o agente"
           />
           <div className="flex flex-wrap items-center gap-2">
-            <div role="radiogroup" aria-label="Executor desta mensagem" className="inline-flex gap-0.5 rounded-lg bg-muted p-0.5">
+            {!vps && <div role="radiogroup" aria-label="Executor desta mensagem" className="inline-flex gap-0.5 rounded-lg bg-muted p-0.5">
               {TASK_AGENTS.map((a) => (
                 <Button
                   key={a}
@@ -196,8 +218,10 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
                   {TASK_AGENT_LABELS[a]}
                 </Button>
               ))}
-            </div>
-            <ModelField agent={agent} value={model} onChange={setModel} compact ariaLabel="Modelo para esta mensagem" className="w-44" />
+            </div>}
+            <ModelField key={agent} agent={agent} value={model} onChange={setModel} compact
+              ariaLabel="Modelo para esta mensagem" className="w-44" vps={!!vps}
+              defaultLabel={vps ? task.execModel || (agent === "codex" ? resolveVpsCodexModel("") : undefined) : undefined} />
             {switching && (
               <label className="flex cursor-pointer items-center gap-2 text-xs">
                 <Checkbox checked={loadContext} onCheckedChange={(checked) => setLoadContext(checked === true)} />
@@ -205,20 +229,16 @@ export function TaskConversation({ task, onSent }: { task: TaskView; onSent: () 
               </label>
             )}
             <span className="text-xs text-muted-foreground">
-              {switching
+              {vps ? (switching && !loadContext ? "Continua no checkout da tarefa." : "Usa o checkout e o histórico da tarefa.") : switching
                 ? `Sessão nova no ${TASK_AGENT_LABELS[agent]}${task.runner ? `, em ${task.runner}` : ""}, na mesma branch.`
                 : `Retoma a mesma sessão${task.runner ? ` em ${task.runner}` : ""}, na mesma branch.`}
             </span>
-            <Button size="sm" className="ml-auto" disabled={pending || blocked || !text.trim()} onClick={send}>
+            <Button size="sm" className="ml-auto" disabled={pending || !!issue || !text.trim()} onClick={send}>
               {pending ? <Loader2Icon className="animate-spin" /> : <SendIcon />}
               Enviar
             </Button>
           </div>
-          {blocked && (
-            <p className="text-xs text-muted-foreground">
-              Esta execução não deixou sessão do agente para continuar. Troque de executor ou use &ldquo;Rodar de novo&rdquo;.
-            </p>
-          )}
+          {issue && <p className="text-xs text-muted-foreground">{issue}</p>}
         </div>
       )}
     </div>

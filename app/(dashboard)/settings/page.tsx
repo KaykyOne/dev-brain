@@ -1,8 +1,10 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 
 import { AiSettingsForm } from "@/components/settings/ai-settings-form";
 import { PageHeader } from "@/components/shared/page-header";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { getAiSettingsView } from "@/lib/assistant/settings";
 import { getCurrentUser } from "@/lib/auth/dal";
@@ -15,7 +17,8 @@ export default async function SettingsPage() {
 
   return (
     <>
-      <PageHeader title="Configurações" description="Preferências da conta e integrações do DevBrain." />
+      <PageHeader title="Configurações" description="Preferências da conta e integrações do DevBrain."
+        actions={<Button nativeButton={false} variant="outline" render={<Link href="/settings/github" />}>Contas GitHub</Button>} />
 
       <Card>
         <CardHeader>

@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+import { defaultVpsCodexModel, vpsCodexModels } from "@/vps-agents/model-policy.mjs";
 import { MODEL_OPTIONS, type TaskAgentId } from "@/lib/validations/task";
 
 const DEFAULT = "__default__";
@@ -23,6 +24,8 @@ export function ModelField({
   ariaLabel,
   compact,
   className,
+  vps,
+  defaultLabel,
 }: {
   agent: TaskAgentId;
   value: string;
@@ -31,14 +34,18 @@ export function ModelField({
   ariaLabel?: string;
   compact?: boolean;
   className?: string;
+  vps?: boolean;
+  defaultLabel?: string;
 }) {
-  const options = MODEL_OPTIONS[agent];
+  const options = vps && agent === "codex" ? vpsCodexModels : MODEL_OPTIONS[agent];
   const known = options.some((o) => o.id === value);
   const [customOpen, setCustomOpen] = useState(false);
   // O campo livre aparece ao escolher "Outro", ou quando o valor atual não está na lista.
   const custom = customOpen || (!!value && !known);
+  const selection = custom ? CUSTOM : value || DEFAULT;
+  const fallback = vps && agent === "codex" ? defaultVpsCodexModel : "Padrão da CLI";
   const items: Record<string, string> = {
-    [DEFAULT]: "Padrão da CLI",
+    [DEFAULT]: defaultLabel || fallback,
     ...Object.fromEntries(options.map((o) => [o.id, o.label.toLowerCase() === o.id ? o.id : `${o.label} · ${o.id}`])),
     [CUSTOM]: "Outro (digitar o ID)…",
   };
@@ -47,7 +54,7 @@ export function ModelField({
     <div className={cn("grid gap-1.5", className)}>
       <Select
         items={items}
-        value={custom ? CUSTOM : value || DEFAULT}
+        value={selection}
         onValueChange={(next) => {
           if (next === CUSTOM) {
             setCustomOpen(true);
@@ -59,10 +66,10 @@ export function ModelField({
         }}
       >
         <SelectTrigger id={id} aria-label={ariaLabel} className={cn("w-full", compact && "h-7 text-xs")}>
-          <SelectValue />
+          <SelectValue>{items[selection]}</SelectValue>
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value={DEFAULT}>Padrão da CLI</SelectItem>
+          <SelectItem value={DEFAULT}>{items[DEFAULT]}</SelectItem>
           {options.length > 0 && <SelectSeparator />}
           {options.map((o) => (
             <SelectItem key={o.id} value={o.id}>
