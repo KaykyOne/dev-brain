@@ -1,7 +1,11 @@
 {
-  "name": "gulosos-ai",
+  "name": "devbrain",
   "version": "0.1.0",
   "private": true,
+  "description": "Memória de longo prazo para agentes de código: contexto versionado em git, servidor MCP e fila de tarefas para Claude Code e Codex.",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -16,7 +20,11 @@
     "test": "vitest run",
     "up": "docker compose up -d --build --wait",
     "down": "docker compose down",
-    "logs": "docker compose logs -f app"
+    "logs": "docker compose logs -f app",
+    "check": "npm run typecheck && npm run lint && npm test",
+    "agents:build": "docker compose -f docker-compose.agents.yml build cli worker",
+    "agents:up": "docker compose -f docker-compose.agents.yml up -d",
+    "agents:logs": "docker compose -f docker-compose.agents.yml logs -f worker"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
