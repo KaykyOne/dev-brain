@@ -19,7 +19,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export async function recordMcpUsage(entry: {
   ownerId: string;
   projectId: string | null;
-  tokenId: string;
+  tokenId: string | null;
   tool: string;
   responseChars: number;
 }) {

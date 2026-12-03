@@ -1,0 +1,63 @@
+name: devbrain-agents
+services:
+  egress:
+    image: node:24-alpine
+    command: ["node", "/srv/egress.mjs"]
+    user: node
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    volumes:
+      - ./vps-agents/egress.mjs:/srv/egress.mjs:ro
+    networks:
+      internet:
+        gw_priority: 1
+      sandbox:
+        aliases: [agent-egress]
+  cli:
+    image: devbrain-agents-cli:local
+    build:
+      context: ./vps-agents
+      target: cli
+    profiles: [build]
+  worker:
+    container_name: devbrain-agents-worker
+    build:
+      context: ./vps-agents
+      target: worker
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 40s
+    tmpfs: [/tmp]
+    depends_on: [egress]
+    environment:
+      VPS_AGENT_URL: ${VPS_AGENT_URL:-${APP_URL:-}}
+      VPS_AGENT_WORKER_TOKEN: ${VPS_AGENT_WORKER_TOKEN:-}
+      VPS_AGENT_PROJECTS: ${VPS_AGENT_PROJECTS:-}
+      VPS_AGENT_WORKSPACES_DIR: ${VPS_AGENT_WORKSPACES_DIR:-/srv/devbrain-checkouts}
+      VPS_AGENT_CPUS: ${VPS_AGENT_CPUS:-1}
+      VPS_AGENT_RAM: ${VPS_AGENT_RAM:-2g}
+      VPS_AGENT_TIMEOUT_SECONDS: ${VPS_AGENT_TIMEOUT_SECONDS:-1800}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - github-state:/var/lib/devbrain-github
+      - type: bind
+        source: ${VPS_AGENT_WORKSPACES_DIR:-/srv/devbrain-checkouts}
+        target: ${VPS_AGENT_WORKSPACES_DIR:-/srv/devbrain-checkouts}
+        read_only: true
+    networks: [internet]
+volumes:
+  github-state:
+    name: devbrain-agents-github-state
+networks:
+  internet: {}
+  sandbox:
+    name: devbrain-agents-sandbox
+    internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

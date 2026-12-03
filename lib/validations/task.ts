@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { nativeRunProgress } from "@/lib/validations/vps-session";
 import { SLUG_PATTERN } from "@/lib/slug";
 
 /** Limites dos anexos: guardados no banco, então são pequenos por design. */
@@ -16,8 +17,34 @@ export const TASK_AGENT_LABELS: Record<(typeof TASK_AGENTS)[number], string> = {
 };
 
 /** Sugestões de modelo por agente (o campo aceita qualquer alias/id que a CLI entenda). */
-export const MODEL_SUGGESTIONS: Record<(typeof TASK_AGENTS)[number], string[]> = {
-  claude: ["opus", "sonnet", "haiku"],
+export type TaskAgentId = (typeof TASK_AGENTS)[number];
+
+/**
+ * Modelos para escolher no painel. O Claude aceita apelidos (sempre o mais novo) e IDs completos. O painel não enxerga as
+ * CLIs, então não conhece os modelos do Codex da sua conta: para ele há "Padrão da CLI" e "Outro" (digitar o ID). A
+ * extensão do VS Code lista todos os modelos do Codex, lidos da própria CLI.
+ */
+export const MODEL_OPTIONS: Record<TaskAgentId, { id: string; label: string }[]> = {
+  claude: [
+    { id: "opus", label: "Opus" },
+    { id: "sonnet", label: "Sonnet" },
+    { id: "haiku", label: "Haiku" },
+    { id: "fable", label: "Fable" },
+    { id: "best", label: "Best" },
+    { id: "opusplan", label: "Opus Plan" },
+    { id: "opus[1m]", label: "Opus · contexto de 1M" },
+    { id: "sonnet[1m]", label: "Sonnet · contexto de 1M" },
+    { id: "fable[1m]", label: "Fable · contexto de 1M" },
+    { id: "claude-fable-5-1", label: "Fable 5.1" },
+    { id: "claude-opus-5-5", label: "Opus 5.5" },
+    { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+    { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+  ],
+  codex: [],
+};
+
+export const MODEL_SUGGESTIONS: Record<TaskAgentId, string[]> = {
+  claude: MODEL_OPTIONS.claude.map((m) => m.id),
   codex: [],
 };
 
@@ -103,6 +130,50 @@ export function sanitizeFileName(name: string): string {
 }
 
 /** Atualização enviada pelo executor (extensão) durante e ao final da tarefa. */
+export const changedRepositorySchema = z.object({
+  path: z.string().trim().min(1).max(500),
+  branch: branchName.optional(),
+  workspace: z.object({
+    bindingId: z.uuid(),
+    baseSha: z.string().regex(/^[a-f0-9]{40}$/),
+    headSha: z.string().regex(/^[a-f0-9]{40}$/),
+  }).optional(),
+});
+export type ChangedRepository = z.infer<typeof changedRepositorySchema>;
+
+export const pullRequestSchema = z.object({
+  path: z.string().trim().min(1).max(500),
+  branch: branchName.refine(Boolean, "Informe a branch"),
+  base: branchName.optional(),
+  title: z.string().trim().min(1).max(200),
+  body: z.string().trim().min(1).max(50_000),
+  headSha: z.string().regex(/^[a-f0-9]{40,64}$/),
+  publishedHeadSha: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
+  url: z.url().refine((v) => new URL(v).protocol === "https:").optional(),
+  account: z.string().max(100).optional(),
+  error: z.string().max(2000).optional(),
+});
+export type TaskPullRequest = z.infer<typeof pullRequestSchema>;
+export type PullRequestJob = { id: string; status: "pending" | "processing" | "done" | "failed" | "cancelled"; updatedAt: string; workerId?: string; repository?: string; error?: string };
+export const executionActivitySchema = z.object({
+  phase: z.enum(["waiting", "preparing", "setup", "planning", "executing", "finalizing", "syncing", "finished"]),
+  detail: z.string().max(500),
+  updatedAt: z.number(),
+  phases: z.array(z.object({ phase: z.string().max(30), startedAt: z.number(), durationMs: z.number().nonnegative().optional() })).max(30),
+  events: z.array(z.object({ at: z.number(), kind: z.enum(["message", "tool", "error"]), text: z.string().max(1000) })).max(40),
+});
+export type ExecutionActivity = z.infer<typeof executionActivitySchema>;
+
+export const vpsWorkspaceSchema = z.object({
+  legacyRoot: z.boolean().optional(),
+  repositories: z.array(z.object({
+    folder: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,79}$/),
+    bindingId: z.uuid().optional(),
+    baseSha: z.string().regex(/^[a-f0-9]{40}$/),
+  })).min(1).max(50),
+});
+export type VpsWorkspace = z.infer<typeof vpsWorkspaceSchema>;
+
 export const taskProgressSchema = z.object({
   runner: z.string().trim().min(1).max(100),
   status: z.enum(["running", "done", "failed", "cancelled"]),
@@ -113,6 +184,11 @@ export const taskProgressSchema = z.object({
   committed: z.boolean().optional(),
   sessionId: z.string().trim().max(200).optional(),
   plan: z.string().max(50_000).optional(),
+  changedRepositories: z.array(changedRepositorySchema).max(200).optional(),
+  vpsWorkspace: vpsWorkspaceSchema.optional(),
+  nativeRun: nativeRunProgress.optional(),
+  pullRequests: z.array(pullRequestSchema).max(200).optional(),
+  activity: executionActivitySchema.optional(),
 });
 
 export type TaskProgress = z.infer<typeof taskProgressSchema>;
@@ -126,6 +202,10 @@ export const taskMessageSchema = z.object({
   content: z.string().trim().min(1, "Escreva a mensagem").max(50_000, "Máximo de 50 mil caracteres"),
   // Modelo para esta continuação (vazio = o de execução da tarefa).
   model: modelName,
+  // Trocar o executor no meio da tarefa: abre uma sessão nova no outro agente.
+  agent: z.enum(TASK_AGENTS).optional(),
+  // Ao trocar, levar o contexto (o pedido, o plano, a conversa e o que já mudou no código).
+  loadContext: flag,
 });
 
 export const taskCommandSchema = z.object({

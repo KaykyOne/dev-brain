@@ -1,6 +1,6 @@
 "use client";
 
-import { FolderGitIcon, LayoutDashboardIcon, ListChecksIcon, PlugIcon, ScrollTextIcon, Settings2Icon, SparklesIcon } from "lucide-react";
+import { BotIcon, FolderGitIcon, LayoutDashboardIcon, ListChecksIcon, PlugIcon, ScrollTextIcon, Settings2Icon, SparklesIcon } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
@@ -24,6 +24,7 @@ const navItems = [
   { title: "Dashboard", href: "/dashboard", icon: LayoutDashboardIcon },
   { title: "Projetos", href: "/projects", icon: FolderGitIcon },
   { title: "Tarefas", href: "/tasks", icon: ListChecksIcon },
+  { title: "Agentes", href: "/agents", icon: BotIcon },
   { title: "Skills", href: "/skills", icon: SparklesIcon },
   { title: "MCP", href: "/mcp", icon: PlugIcon },
   { title: "Logs", href: "/logs", icon: ScrollTextIcon },

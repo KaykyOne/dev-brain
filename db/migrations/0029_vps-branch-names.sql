@@ -1,0 +1,1 @@
+ALTER TABLE "agent_tasks" ADD COLUMN "vps_branch_name" text;

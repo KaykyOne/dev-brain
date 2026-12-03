@@ -10,7 +10,8 @@
 ### A memória de longo prazo dos seus agentes de código.
 
 Regras, skills, decisões e notas de cada projeto em um repositório git,
-entregues ao **Claude Code**, ao **Codex** e a qualquer agente compatível por **um único servidor MCP**.
+entregues ao **Claude Code**, ao **Codex** e a qualquer agente compatível por **um único servidor MCP**,
+com uma fila de tarefas que roda os agentes na sua máquina ou, isolados, na sua VPS.
 
 ![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=nextdotjs)
 ![React](https://img.shields.io/badge/React-19-61dafb?logo=react&logoColor=black)
@@ -22,9 +23,8 @@ entregues ao **Claude Code**, ao **Codex** e a qualquer agente compatível por *
 [Como funciona](#-como-funciona) ·
 [Em 3 passos](#-em-3-passos) ·
 [Recursos](#-recursos) ·
-[Tarefas para agentes](#-tarefas-para-agentes) ·
 [Rodando](#-rodando) ·
-[Ferramentas MCP](#-ferramentas-mcp)
+[Documentação](#-documentação)
 
 </div>
 
@@ -35,9 +35,9 @@ entregues ao **Claude Code**, ao **Codex** e a qualquer agente compatível por *
 Todo agente de código começa a sessão do zero. Ele não lembra as convenções do time, as decisões do mês passado nem o
 "aqui não pode fazer push". Você explica de novo, ou ele erra de novo.
 
-O **DevBrain** resolve isso dando a cada projeto um **repositório git de contexto**. É ali que ficam as regras, as
-skills, a visão geral, as tasks e as notas. Esse contexto chega ao agente pelo MCP, e o agente é obrigado a lê-lo
-antes de mexer em qualquer coisa. Ao terminar, ele grava o que aprendeu, e cada gravação vira um commit.
+O **DevBrain** dá a cada projeto um **repositório git de contexto** com as regras, as skills, a visão geral, as tasks e
+as notas. O contexto chega ao agente pelo MCP, e o agente é obrigado a lê-lo antes de mexer em qualquer coisa. Ao
+terminar, ele grava o que aprendeu, e cada gravação vira um commit.
 
 > **Git é a fonte da verdade.** O PostgreSQL guarda só metadados e estado operacional. O conteúdo tem histórico
 > completo, diff e blame, como qualquer código.
@@ -54,28 +54,35 @@ flowchart LR
     subgraph Hub["DevBrain"]
         MCP["Servidor MCP<br/><b>devbrain</b>"]
         Web["🖥️ Painel web"]
+        Queue["📋 Fila de tarefas"]
         R1[("📁 loja")]
         R2[("📁 api")]
-        R3[("📁 site")]
+    end
+
+    subgraph Exec["Executores"]
+        VS["🧩 VS Code<br/>Agent Tasks"]
+        VPS["🐳 VPS<br/>containers isolados"]
     end
 
     A -- "diz qual projeto usar" --> Agent
     Agent -- "lê o contexto e<br/>registra o que aprendeu" --> MCP
     MCP --> R1
     MCP -.-> R2
-    MCP -.-> R3
-    Web -- "projetos, skills,<br/>acesso e revisões" --> R1
+    Web --> Queue
+    Queue --> VS
+    Queue --> VPS
+    VPS -- "MCP" --> MCP
 ```
 
-- **Um servidor só.** Você instala o MCP `devbrain` uma vez por máquina e ele atende todos os projetos.
-- **O `AGENTS.md` aponta o projeto.** Cada projeto de código diz qual é o seu slug no DevBrain, e o agente o passa em
+- **Um servidor só.** Você instala o MCP `devbrain` uma vez por máquina, e ele atende todos os projetos.
+- **O `AGENTS.md` aponta o projeto.** Cada projeto de código informa o próprio slug no DevBrain, e o agente o passa em
   toda chamada.
 - **Você controla o acesso.** Só projetos **ativos** respondem. Num projeto desativado, o agente recebe um aviso para
   pedir a reativação, e você recebe uma notificação.
 
 ## 🚀 Em 3 passos
 
-**1. Crie o projeto.** Pelo painel, ou peça ao agente (`create_project`). O repositório nasce pronto, no padrão do hub:
+**1. Crie o projeto.** Crie pelo painel ou peça ao agente (`create_project`). O repositório já nasce no padrão do hub:
 
 ```
 loja/
@@ -91,18 +98,13 @@ loja/
 **2. Instale o MCP uma vez.** Em **MCP → Instalação**, gere a chave de acesso e copie o comando já preenchido:
 
 ```bash
-# Claude Code
 claude mcp add --transport http --scope user devbrain https://seu-app/api/mcp \
   --header "Authorization: Bearer <SUA_CHAVE>"
-
-# Codex
-export DEVBRAIN_TOKEN="<SUA_CHAVE>"
-codex mcp add devbrain --url https://seu-app/api/mcp --bearer-token-env-var DEVBRAIN_TOKEN
 ```
 
-**3. Cole o `AGENTS.md` no projeto de código.** Em **MCP → AGENTS.md**, escolha o projeto e copie ou baixe o texto (ele
-também já vem em `raiz/AGENTS.md`). É ele que torna o MCP **obrigatório**: o agente lê o índice e as skills antes de
-qualquer task, lista o que leu, registra o que aprender e para se o MCP falhar.
+**3. Cole o `AGENTS.md` no projeto de código.** Em **MCP → AGENTS.md**, escolha o projeto e copie o texto. É ele que
+torna o MCP **obrigatório**: o agente lê o índice e as skills antes de qualquer task, registra o que aprender e para se
+o MCP falhar.
 
 ## ✨ Recursos
 
@@ -111,16 +113,15 @@ qualquer task, lista o que leu, registra o que aprender e para se o MCP falhar.
 <td width="50%" valign="top">
 
 ### 📁 Projetos
-Um repositório git de contexto por projeto, com navegação de arquivos, histórico de commits e um gráfico de atividade
-no dashboard. Ative ou desative o acesso do MCP com um clique.
+Um repositório git de contexto por projeto, com navegação de arquivos, histórico de commits e gráfico de atividade.
+Ative ou desative o acesso do MCP com um clique.
 
 </td>
 <td width="50%" valign="top">
 
 ### 🔌 Um MCP para tudo
-Servidor Streamable HTTP com uma única chave de acesso, que você vê e copia no painel quando quiser, com os comandos do
-Claude Code e do Codex já preenchidos. Gerar uma chave nova revoga a anterior, e **Revogar todos os tokens** derruba
-todo acesso de uma vez.
+Servidor Streamable HTTP com uma única chave de acesso e comandos prontos para o Claude Code e o Codex. Uma chave nova
+revoga a anterior, e **Revogar todos os tokens** derruba todo acesso de uma vez.
 
 </td>
 </tr>
@@ -128,15 +129,31 @@ todo acesso de uma vez.
 <td valign="top">
 
 ### ✨ Skills em três níveis
-**Universais** valem para todos os projetos. As da **biblioteca** são criadas uma vez e aplicadas em vários projetos. As
-**de projeto** são de um só. Tem busca com grifo, promoção a universal e importação de `SKILL.md`.
+**Universais** valem para todos os projetos. As da **biblioteca** são aplicadas em vários. As **de projeto** valem para
+um só. Inclui busca com grifo, promoção a universal e importação de `SKILL.md`.
 
 </td>
 <td valign="top">
 
-### 📝 Editor Markdown
-CodeMirror 6 com barra de formatação, modo dividido e preview (GFM, sem HTML cru). Os arquivos do repositório abrem
-renderizados ou como código.
+### 🐳 Agentes na VPS
+Claude Code e Codex em containers read-only, sem terminal e sem acesso à internet além dos provedores de IA. O agente
+edita pelo MCP, o worker faz os commits, e você revisa o diff e confirma o push do PR.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🧑‍💻 Fila de tarefas
+Tarefas com anexos, plano, modelo por etapa e conversa que continua na mesma sessão. O *claim* é atômico, há exclusão
+por branch e a troca de agente no meio da tarefa leva o contexto.
+
+</td>
+<td valign="top">
+
+### 🧩 Extensão do VS Code
+A **Agent Tasks** pega a próxima tarefa da fila, executa numa branch isolada na sua máquina e reporta o resultado. A
+configuração vem do MCP que você já tem.
 
 </td>
 </tr>
@@ -144,15 +161,15 @@ renderizados ou como código.
 <td valign="top">
 
 ### 🤖 Assistente de IA
-Um chat no canto da tela que cria skills e projetos e grava contexto. Cada ação aparece como um passo, com o antes e o
-depois. Ações destrutivas pedem sua aprovação, e essa regra é imposta no servidor.
+Um chat no painel que cria skills e projetos e grava contexto. Cada ação aparece com o antes e o depois. Ações
+destrutivas pedem aprovação, e essa regra é imposta no servidor.
 
 </td>
 <td valign="top">
 
 ### ✅ Revisão humana
-Quando a mudança precisa de aprovação, o agente usa `propose_change` em vez de gravar direto. A proposta fica pendente
-no projeto, e você é notificado.
+Quando a mudança precisa de aprovação, o agente usa `propose_change` em vez de gravar direto. A proposta fica pendente,
+e você é notificado.
 
 </td>
 </tr>
@@ -166,226 +183,35 @@ Avisos de propostas novas, de agentes tentando usar projetos desativados e de ta
 <td valign="top">
 
 ### 🪵 Logs
-Erros e eventos do servidor (inclusive cada ferramenta MCP chamada) ficam persistidos e filtráveis no painel. Tokens e
-senhas são redigidos antes de gravar.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-### 🧑‍💻 Tarefas para agentes
-Uma **fila** de tarefas para o Claude Code e o Codex, com anexos, modelo de planejamento e de execução, e conversa que
-continua. Cadastre pela página **Tarefas** e acompanhe o log ao vivo.
-
-</td>
-<td valign="top">
-
-### 🧩 Extensão do VS Code
-A **Agent Tasks** pega a próxima tarefa da fila, executa numa branch isolada na sua máquina e reporta o resultado. A
-configuração vem do MCP que você já tem.
+Erros, eventos e cada ferramenta MCP chamada ficam persistidos e filtráveis no painel. Tokens e senhas são redigidos
+antes de gravar.
 
 </td>
 </tr>
 </table>
 
-## 🧰 Ferramentas MCP
-
-| Ferramenta | O que faz |
-|---|---|
-| `list_projects` | Lista os projetos da conta, com slug e se está ativo |
-| `create_project` | Cria um projeto e o repositório de contexto no padrão do hub, já ativo |
-| `get_project` | Metadados do projeto e estado do repositório |
-| `list_context_files` | Arquivos versionados (com filtro por pasta) |
-| `read_context_file` | Lê um arquivo (`README.md`, `00-base.md`, `skills/...`) |
-| `write_context_file` | Grava um arquivo e faz **um commit local** só com ele |
-| `repo_log` | Últimos commits do repositório |
-| `list_skills` · `get_skill` | Skills que valem para o projeto (o escopo mais específico vence) |
-| `propose_change` · `get_change` | Propõe uma alteração para revisão humana e consulta o estado dela |
-
-Todas, exceto `list_projects` e `create_project`, recebem `project` (o slug). Nunca há push: o repositório é local, e
-o conteúdo com cara de segredo é recusado.
-
-## 🧑‍💻 Tarefas para agentes
-
-O DevBrain guarda a **fila de tarefas** dos seus agentes de código. Quem executa é a extensão
-**Agent Tasks** do VS Code, na sua máquina: o servidor não roda agente nenhum, só coordena.
-
-```mermaid
-sequenceDiagram
-    actor U as Você
-    participant D as DevBrain
-    participant E as Extensão Agent Tasks
-    participant A as Claude Code / Codex
-
-    U->>D: cadastra a tarefa na página Tarefas
-    E->>D: POST /api/tasks/claim
-    D-->>E: próxima da fila (atômico)
-    E->>A: planeja e executa numa branch isolada
-    loop enquanto executa
-        E->>D: PATCH /api/tasks/:id (sinal de vida, log)
-    end
-    E->>D: PATCH /api/tasks/:id (resultado, sessão)
-    D-->>U: 🔔 notificação no sino
-    U->>D: continua a conversa
-    E->>A: retoma a mesma sessão
-```
-
-A página **Tarefas** tem os filtros **Pendentes**, **Ativas** e **Concluídas**, o formulário de nova tarefa (projeto,
-agente, modelos, "planejar antes", branch e anexos por arrastar, colar print ou escolher arquivo) e, no detalhe de cada
-tarefa, a conversa, o log ao vivo e as ações de cancelar, reordenar, editar, rodar de novo e excluir.
-
-**Garantias do servidor**
-
-- O *claim* da próxima tarefa é atômico (`FOR UPDATE SKIP LOCKED`): duas máquinas nunca pegam a mesma.
-- Duas tarefas da mesma branch no mesmo projeto não rodam ao mesmo tempo.
-- Uma continuação de conversa só é entregue à **máquina que tem a sessão** do agente.
-- Sem sinal de vida por **2 minutos**, a tarefa em execução vira falha, e você é avisado no sino.
-- Anexos: até 10 arquivos, 10 MB cada e 25 MB por tarefa, guardados no PostgreSQL. Só imagens raster abrem inline; o
-  resto sempre baixa.
-
-### API
-
-Autenticação: a **chave de acesso do MCP** (`Authorization: Bearer dvb_...`), usada pela extensão, ou o cookie de sessão
-do painel, e nesse caso as escritas só valem para a mesma origem.
-
-| Rota | O que faz |
-|---|---|
-| `GET /api/tasks?projects=a,b` | Lista as tarefas (filtra pelos slugs) |
-| `POST /api/tasks` | Cadastra uma tarefa (`multipart/form-data` com anexos em `attachments`, ou JSON com `data` em base64) |
-| `DELETE /api/tasks?projects=a,b` | Remove as concluídas e canceladas |
-| `GET /api/tasks/projects` | Projetos da conta, para a extensão validar a conexão |
-| `POST /api/tasks/claim` | Reivindica a próxima tarefa dos projetos abertos na máquina |
-| `GET /api/tasks/:id` | Detalhe, com log, plano e conversa |
-| `PATCH /api/tasks/:id` | Progresso do executor: sinal de vida, log, plano, sessão e resultado |
-| `POST /api/tasks/:id` | Comandos do usuário: `cancel`, `retry`, `up`, `down` |
-| `PUT /api/tasks/:id` | Edita uma tarefa com erro ou cancelada (não a coloca na fila) |
-| `DELETE /api/tasks/:id` | Exclui a tarefa (menos se estiver em execução) |
-| `POST /api/tasks/:id/messages` | Continua a conversa: a tarefa volta à fila na máquina da sessão |
-| `GET /api/tasks/:id/attachments/:attachmentId` | Baixa um anexo |
-
-Tabelas: `agent_tasks`, `agent_task_attachments` e `agent_task_messages` (migrations `0013` e `0014`, aplicadas sozinhas
-quando o servidor sobe).
-
-### Usando
-
-1. Faça o deploy normalmente: as migrations rodam na subida.
-2. Instale a extensão (o README dela tem o passo a passo) e rode **Agent Tasks: Conectar ao DevBrain**. A
-   URL e a chave vêm preenchidas do MCP que você já configurou.
-3. Abra no VS Code a pasta de um projeto com o trecho `Projeto no DevBrain: ...` no `AGENTS.md`, e cadastre tarefas pela
-   extensão ou pela página **Tarefas**.
-
 ## 🛠️ Rodando
 
-### Com Docker (recomendado)
-
 ```bash
-cp .env.example .env     # ajuste APP_URL e ADMIN_* (o assistente de IA se configura no painel)
-npm run up               # builda e sobe Postgres, migrations e app em http://localhost:3000
-npm run logs             # acompanha os logs do app
-npm run down             # derruba (os volumes do banco e dos repositórios são mantidos)
+cp .env.example .env     # ajuste APP_URL, ADMIN_* e as senhas
+npm run up               # Postgres + migrations + app em http://localhost:3000
 ```
 
-São três serviços: `db` (Postgres 17), `migrate` (aplica as migrations e encerra) e `app` (Next.js standalone, que só
-sobe depois das migrations). Os repositórios de contexto ficam no volume `contextrepos`, então **faça backup dele**.
+Para desenvolver: `npm install`, `npm run db:up` e `npm run dev`. Para rodar agentes na VPS: `npm run agents:build` e
+`npm run agents:up`. Os detalhes estão em [desenvolvimento](docs/desenvolvimento.md), [deploy](docs/deploy.md) e
+[executor na VPS](docs/agentes-vps.md).
 
-> [!IMPORTANT]
-> A chave de acesso fica no banco **cifrada** (AES-256-GCM); a autenticação usa só o hash. A chave que cifra vem de
-> `TOKEN_ENCRYPTION_KEY` (`openssl rand -base64 32`) ou, sem ela, é gerada em `.secrets/token.key` dentro do volume
-> `contextrepos`. Se ela se perder, o painel não consegue mais exibir a chave atual: gere uma nova.
+## 📚 Documentação
 
-### Desenvolvimento
-
-```bash
-npm install
-cp .env.example .env
-npm run db:up            # sobe só o Postgres
-npm run dev              # aplica as migrations pendentes ao iniciar
-```
-
-> [!NOTE]
-> O serviço `db` do compose não publica a porta 5432 no host. Para rodar o app fora do Docker, exponha a porta (por
-> exemplo, `ports: ["5432:5432"]`) ou aponte o `DATABASE_URL` para o IP do container.
-
-No primeiro boot o app cria o usuário `ADMIN_EMAIL` com a senha `ADMIN_INITIAL_PASSWORD` (padrão `Senha123?`). Troque a
-senha em **Perfil**.
-
-| Script | |
+| | |
 |---|---|
-| `npm test` | Testes (Vitest) |
-| `npm run typecheck` | Checagem de tipos |
-| `npm run lint` | ESLint |
-| `npm run db:generate` | Gera uma migration depois de mudar o schema |
-| `npm run db:migrate` | Aplica as migrations manualmente |
-| `npm run db:studio` | Drizzle Studio |
-
-<details>
-<summary><b>🤖 Configurar o assistente de IA</b></summary>
-
-<br/>
-
-Configure em **Configurações → Assistente de IA**: provedor (DeepSeek, OpenAI, OpenRouter ou qualquer API compatível
-com a da OpenAI), chave de API, modelo, URL, modo de raciocínio e máximo de passos. Vem pronto para o **DeepSeek
-Flash**, e basta colar a chave. Ela fica cifrada no banco e nunca vai para o navegador; a tela mostra só o final dela.
-
-Enquanto nada for salvo nessa página, valem as variáveis `AI_*` do `.env` (`AI_API_KEY`, `AI_PROVIDER`, `AI_MODEL`,
-`AI_BASE_URL`, `AI_THINKING`, `AI_MAX_STEPS`). No primeiro salvamento, a chave do `.env` é trazida para a página se o
-campo ficar vazio, e daí em diante o `.env` deixa de ser usado.
-
-O que o assistente pode fazer está em `lib/assistant/actions.json`. Cada ação tem `enabled`, `confirm` (exige aprovação
-no chat) e `mutates`, e toda remoção tem `confirm: true` (um teste garante). Para adicionar uma ação, descreva-a no
-JSON, valide os argumentos em `schemas.ts` e implemente o handler em `handlers.ts`. Os testes conferem que os três estão
-alinhados.
-
-A rota `/api/assistant` exige sessão e aceita até 30 mensagens por minuto. Os argumentos passam por esquemas estritos, e
-o conteúdo lido (skills e arquivos) é tratado como dado, nunca como instrução.
-
-</details>
-
-<details>
-<summary><b>🌐 Publicar sob um prefixo (ex.: <code>/ai</code>)</b></summary>
-
-<br/>
-
-O prefixo vem do caminho de `APP_URL` (`https://exemplo.com/ai` vira `basePath: "/ai"`) e é definido em um único lugar,
-`lib/env.ts`. Links, redirects, assets, `fetch` e o endpoint MCP seguem esse valor. Sem prefixo, use
-`APP_URL=http://localhost:3000`.
-
-- O valor é fixado no **build**: trocar `APP_URL` exige rebuild (`npm run up` já faz).
-- O proxy reverso deve **repassar o caminho completo, sem remover o prefixo**.
-  - **nginx:** `location /ai/ { proxy_pass http://127.0.0.1:3000; }`, sem barra final no `proxy_pass`.
-  - **Traefik:** não use o middleware `StripPrefix`.
-  - **Caddy:** use `handle` (e **não** `handle_path`) e não adicione `redir /ai /ai/`, que geraria um loop:
-
-    ```caddy
-    @ai path /ai /ai/*
-    handle @ai {
-        reverse_proxy 127.0.0.1:3000
-    }
-    ```
-
-    Se o Caddyfile está montado como **arquivo** num container, editores que trocam o arquivo (inode novo) fazem o
-    `caddy reload` não aplicar nada. Use `docker restart caddy`.
-
-O deploy na VPS é feito com o `autodeploy`; veja [AUTODEPLOY.md](AUTODEPLOY.md).
-
-</details>
-
-<details>
-<summary><b>🪵 O que vai para os Logs</b></summary>
-
-<br/>
-
-Tudo é gravado na tabela `app_logs` e aparece na página **Logs**, com filtro por nível, busca e stack:
-
-- falhas que o usuário vê (ex.: criação de repositório);
-- erros não tratados de renderização, route handlers e server actions (`onRequestError`);
-- cada ferramenta MCP chamada pelo agente;
-- o diagnóstico da subida: git instalado e pasta dos repositórios gravável.
-
-Registros com mais de 30 dias são apagados na subida. Tudo também sai no stdout (`npm run logs`).
-
-</details>
+| [Arquitetura](docs/arquitetura.md) | componentes, fluxos, modelo de dados e decisões |
+| [Ferramentas MCP](docs/mcp.md) | instalação, ferramentas e regras do servidor |
+| [Tarefas para agentes](docs/tarefas.md) | fila, extensão do VS Code, PRs e API `/api/tasks` |
+| [Executor na VPS](docs/agentes-vps.md) | instalação, isolamento, espaço de trabalho e operação |
+| [Segurança](docs/seguranca.md) | autenticação, segredos, sandbox e checklist de produção |
+| [Deploy](docs/deploy.md) | Docker Compose, prefixo de URL, proxy reverso e logs |
+| [Desenvolvimento](docs/desenvolvimento.md) | ambiente, scripts, migrations e convenções |
 
 ## 🏗️ Por dentro
 
@@ -393,19 +219,21 @@ Registros com mais de 30 dias são apagados na subida. Tudo também sai no stdou
 Drizzle ORM + PostgreSQL · MCP SDK · Zod · Vitest · Docker.
 
 ```
-app/                  rotas (App Router) e route handlers: /api/mcp, /api/assistant, /api/tasks, /api/auth/*
-components/           UI (shadcn/ui), editor Markdown, assistente, skills, MCP, tarefas
+app/              rotas (App Router) e route handlers: /api/mcp, /api/tasks, /api/agents, /api/assistant
+components/       UI por domínio (shadcn/ui em components/ui)
 lib/
-├── agent/            servidor MCP, chave de acesso, instruções do AGENTS.md
-├── context-repo/     operações git nos repositórios de contexto (com lock por repositório)
-├── skills/           skills, escopos e busca
-├── tasks/            fila de tarefas dos agentes: claim, progresso, conversa e anexos
-├── assistant/        assistente de IA: ações, esquemas, handlers e streaming
-├── auth/             scrypt + sessões no banco; validação no DAL
-└── env.ts            variáveis de ambiente validadas com Zod
-db/                   schema Drizzle e migrations
-templates/context/    modelo do repositório de contexto de cada projeto
-proxy.ts              redirecionamento otimista para o login
+├── agent/        servidor MCP, chave de acesso e instruções do AGENTS.md
+├── context-repo/ git dos repositórios de contexto (lock por repositório)
+├── tasks/        fila de tarefas: claim, progresso, conversa, anexos e PRs
+├── vps-agents/   lado do servidor do executor na VPS
+├── skills/       escopos, resolução e busca
+├── assistant/    assistente de IA: ações, esquemas e handlers
+├── auth/         scrypt, sessões e DAL
+└── security/     cifragem, caminhos, detecção de segredos e rate limit
+db/               schema Drizzle e migrations
+vps-agents/       worker, proxy de saída e MCP de stdio do executor (sem dependências)
+templates/        modelo do repositório de contexto
+docs/             documentação
 ```
 
 ## 🗺️ Roadmap
@@ -413,9 +241,9 @@ proxy.ts              redirecionamento otimista para o login
 - [x] Fundação e projetos
 - [x] Editor Markdown e skills
 - [x] API para agentes (MCP)
-- [x] Fila de tarefas para agentes, com a extensão do VS Code
-- [ ] Integração com o GitHub
-- [ ] Sincronização e PRs
+- [x] Fila de tarefas com a extensão do VS Code
+- [x] Executor isolado na VPS, com perfis do GitHub, diff e PR
+- [ ] Sincronização do contexto com o GitHub
 
 <br/>
 
