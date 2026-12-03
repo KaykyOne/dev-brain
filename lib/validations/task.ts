@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { nativeRunProgress } from "@/lib/validations/vps-session";
 import { SLUG_PATTERN } from "@/lib/slug";
 
 /** Limites dos anexos: guardados no banco, então são pequenos por design. */
@@ -132,6 +133,11 @@ export function sanitizeFileName(name: string): string {
 export const changedRepositorySchema = z.object({
   path: z.string().trim().min(1).max(500),
   branch: branchName.optional(),
+  workspace: z.object({
+    bindingId: z.uuid(),
+    baseSha: z.string().regex(/^[a-f0-9]{40}$/),
+    headSha: z.string().regex(/^[a-f0-9]{40}$/),
+  }).optional(),
 });
 export type ChangedRepository = z.infer<typeof changedRepositorySchema>;
 
@@ -158,6 +164,16 @@ export const executionActivitySchema = z.object({
 });
 export type ExecutionActivity = z.infer<typeof executionActivitySchema>;
 
+export const vpsWorkspaceSchema = z.object({
+  legacyRoot: z.boolean().optional(),
+  repositories: z.array(z.object({
+    folder: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,79}$/),
+    bindingId: z.uuid().optional(),
+    baseSha: z.string().regex(/^[a-f0-9]{40}$/),
+  })).min(1).max(50),
+});
+export type VpsWorkspace = z.infer<typeof vpsWorkspaceSchema>;
+
 export const taskProgressSchema = z.object({
   runner: z.string().trim().min(1).max(100),
   status: z.enum(["running", "done", "failed", "cancelled"]),
@@ -169,6 +185,8 @@ export const taskProgressSchema = z.object({
   sessionId: z.string().trim().max(200).optional(),
   plan: z.string().max(50_000).optional(),
   changedRepositories: z.array(changedRepositorySchema).max(200).optional(),
+  vpsWorkspace: vpsWorkspaceSchema.optional(),
+  nativeRun: nativeRunProgress.optional(),
   pullRequests: z.array(pullRequestSchema).max(200).optional(),
   activity: executionActivitySchema.optional(),
 });

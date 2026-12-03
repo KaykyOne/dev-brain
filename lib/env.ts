@@ -18,6 +18,9 @@ const envSchema = z.object({
   ADMIN_INITIAL_PASSWORD: z.string().min(8).default("Senha123?"),
   // Pasta onde ficam os repositórios git de contexto (um por projeto). Em produção, aponte para um volume.
   CONTEXT_REPOS_DIR: z.string().min(1).default("./data/context-repos"),
+  // Slugs permitidos na fila de execução da VPS, separados por vírgula.
+  VPS_AGENT_PROJECTS: z.string().default("").transform((value) => value.split(",").map((slug) => slug.trim()).filter(Boolean)),
+  VPS_AGENT_WORKER_TOKEN: optional(z.string().min(32)),
   // Assistente de IA: valor inicial, usado só enquanto nada for salvo em Configurações (tabela ai_settings).
   // A chave nunca vai para o navegador.
   AI_PROVIDER: z.enum(["deepseek", "openai", "openrouter", "custom"]).default("deepseek"),

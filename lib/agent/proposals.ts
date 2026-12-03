@@ -26,7 +26,7 @@ export type ProposeChangeResult =
   | { ok: false; error: string };
 
 export async function createAgentProposal(
-  context: AgentContext,
+  context: Pick<AgentContext, "ownerId" | "tokenName">,
   project: Pick<Project, "id" | "name" | "slug">,
   input: z.infer<typeof proposeChangeSchema>,
 ): Promise<ProposeChangeResult> {

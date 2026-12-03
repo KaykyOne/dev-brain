@@ -3,13 +3,16 @@ import "server-only";
 import { and, asc, desc, eq, gt, inArray, lt, ne, sql } from "drizzle-orm";
 
 import { db } from "@/db";
-import { agentTaskAttachments, agentTaskMessages, agentTasks, projects, type AgentTask } from "@/db/schema";
+import { agentTaskAttachments, agentTaskMessages, agentTasks, projects, vpsProjectWork, vpsTaskRuns, vpsTaskSessions, type AgentTask } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import { fail, type ActionResult } from "@/lib/action-result";
 import { notify } from "@/lib/notifications";
-import type { ChangedRepository, CreateTaskValues, EditTaskValues, TaskCommand, TaskProgress } from "@/lib/validations/task";
+import type { ChangedRepository, CreateTaskValues, EditTaskValues, TaskCommand, TaskProgress, VpsWorkspace } from "@/lib/validations/task";
 
 /** Sem sinal de vida do executor por este tempo, a tarefa em execução é dada como falha. */
+import { recordNativeProgress, startNativeRun, type NativeRun } from "@/lib/vps-agents/native-runs";
+import { failPublicationDraft, findDrafting, finishPublicationDraft } from "@/lib/vps-agents/publication-draft";
+import { queueNativeFollowUp, vpsFollowUp } from "@/lib/vps-agents/session-queue";
 const STALE_AFTER_MS = 2 * 60_000;
 
 export type AttachmentInfo = { id: string; name: string; mimeType: string; size: number };
@@ -30,6 +33,7 @@ export type TaskView = {
   source: string;
   runner: string | null;
   resultBranch: string | null;
+  vpsBranchName?: string | null;
   changedRepositories: ChangedRepository[] | null;
   pullRequests: AgentTask["pullRequests"];
   prRequest: AgentTask["prRequest"];
@@ -54,6 +58,10 @@ export type TaskView = {
   logTail?: string | null;
   plan?: string | null;
   sessionId?: string | null;
+  vpsWorkspace?: VpsWorkspace | null;
+  nativeRun?: NativeRun;
+  publicationDraft?: boolean;
+  publicationRevision?: { folder: string; baseSha: string; headSha: string };
   messages?: TaskMessageView[];
 };
 
@@ -70,10 +78,14 @@ export type TaskMessageView = {
 };
 
 type AgentName = AgentTask["agent"];
+type TaskDestination = AgentTask["destination"];
 
 type NewAttachment = { name: string; mimeType: string; content: Buffer };
 
 const iso = (date: Date | null) => (date ? date.toISOString() : null);
+
+const taskHref = (destination: TaskDestination, id: string) =>
+  destination === "vps" ? `/agents/${id}` : `/tasks?task=${id}`;
 
 function toView(
   row: AgentTask,
@@ -96,6 +108,7 @@ function toView(
     source: row.source,
     runner: row.runner,
     resultBranch: row.resultBranch,
+    ...(row.destination === "vps" ? { vpsBranchName: row.vpsBranchName } : {}),
     changedRepositories: row.changedRepositories,
     // A listagem não transporta descrições longas em cada polling; getTask entrega os textos completos.
     pullRequests: withLog ? row.pullRequests : row.pullRequests?.map(pr => ({ ...pr, body: "" })) ?? null,
@@ -116,7 +129,7 @@ function toView(
     hasSession: !!row.sessionId,
     // Na fila e já executada por alguma máquina: é uma continuação (inclusive a que troca de executor, sem sessão).
     isFollowUp: row.status === "queued" && !!row.runner,
-    ...(withLog ? { logTail: row.logTail, plan: row.plan, sessionId: row.sessionId } : {}),
+    ...(withLog ? { logTail: row.logTail, plan: row.plan, sessionId: row.sessionId, ...(row.destination === "vps" ? { vpsWorkspace: row.vpsWorkspace } : {}) } : {}),
   };
 }
 
@@ -158,17 +171,38 @@ async function attachmentsFor(taskIds: string[]): Promise<Map<string, Attachment
 }
 
 /** Marca como falha as tarefas cujo executor sumiu (VS Code fechado, máquina desligada) e avisa no sino. */
-export async function reapStaleTasks(ownerId: string) {
+async function reapStaleTasks(ownerId: string, destination: TaskDestination) {
   const cutoff = new Date(Date.now() - STALE_AFTER_MS);
-  const reaped = await db
-    .update(agentTasks)
-    .set({
-      status: sql`case when ${agentTasks.cancelRequestedAt} is not null then 'cancelled'::task_status else 'failed'::task_status end`,
-      error: "O executor parou de responder (VS Code fechado ou máquina desligada).",
-      finishedAt: new Date(),
-    })
-    .where(and(eq(agentTasks.ownerId, ownerId), eq(agentTasks.status, "running"), lt(agentTasks.heartbeatAt, cutoff)))
-    .returning({ id: agentTasks.id, projectId: agentTasks.projectId, title: agentTasks.title, status: agentTasks.status, runner: agentTasks.runner });
+  const reaped = await db.transaction(async (tx) => {
+    const drafting = destination === "vps" ? sql`exists (
+      select 1 from ${vpsProjectWork} where ${vpsProjectWork.taskId} = ${agentTasks.id} and ${vpsProjectWork.status} = 'drafting'
+    )` : sql`false`;
+    const reaped = await tx
+      .update(agentTasks)
+      .set({
+        status: sql`case when ${drafting} then 'done'::task_status when ${agentTasks.cancelRequestedAt} is not null then 'cancelled'::task_status else 'failed'::task_status end`,
+        error: sql`case when ${drafting} then ${agentTasks.error} else ${destination === "vps"
+          ? "O executor da VPS parou de responder." : "O executor parou de responder (VS Code fechado ou máquina desligada)."} end`,
+        finishedAt: sql`case when ${drafting} then ${agentTasks.finishedAt} else now() end`,
+      })
+      .where(and(eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, destination), eq(agentTasks.status, "running"), lt(agentTasks.heartbeatAt, cutoff)))
+      .returning({ id: agentTasks.id, projectId: agentTasks.projectId, title: agentTasks.title, status: agentTasks.status, runner: agentTasks.runner });
+
+    if (destination === "vps" && reaped.length) {
+      for (const task of reaped) {
+        if (task.status === "done") {
+          const job = await findDrafting(tx, task.id);
+          if (job) await failPublicationDraft(tx, job, "O executor da VPS parou de responder.", new Date());
+        }
+        await tx.update(vpsTaskSessions).set({ status: "failed", error: "O executor da VPS parou de responder." })
+          .where(and(eq(vpsTaskSessions.taskId, task.id), eq(vpsTaskSessions.status, "starting")));
+        await tx.update(vpsTaskRuns).set({ status: task.status === "done" ? "failed" : task.status, finishedAt: new Date(), error: "O executor da VPS parou de responder." })
+          .where(and(eq(vpsTaskRuns.taskId, task.id), eq(vpsTaskRuns.status, "running")));
+      }
+    }
+
+    return reaped;
+  });
 
   for (const task of reaped.filter((t) => t.status === "failed")) {
     await notify({
@@ -177,22 +211,27 @@ export async function reapStaleTasks(ownerId: string) {
       kind: "task.failed",
       title: `Tarefa falhou: ${task.title}`,
       body: `O executor${task.runner ? ` (${task.runner})` : ""} parou de responder.`,
-      href: `/tasks?task=${task.id}`,
+      href: taskHref(destination, task.id),
     });
   }
 }
 
 export async function listTasks(
   ownerId: string,
-  { projects: slugs, status, limit = 200 }: { projects?: string[]; status?: AgentTask["status"]; limit?: number } = {},
+  { projects: slugs, status, limit = 200, destination = "vscode" }: {
+    projects?: string[];
+    status?: AgentTask["status"];
+    limit?: number;
+    destination?: TaskDestination;
+  } = {},
 ): Promise<TaskView[]> {
-  await reapStaleTasks(ownerId);
+  await reapStaleTasks(ownerId, destination);
 
   const rows = await db
     .select({ task: agentTasks, project: { slug: projects.slug, name: projects.name } })
     .from(agentTasks)
     .innerJoin(projects, eq(projects.id, agentTasks.projectId))
-    .where(and(eq(agentTasks.ownerId, ownerId), slugs?.length ? inArray(projects.slug, slugs) : undefined,
+    .where(and(eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, destination), slugs?.length ? inArray(projects.slug, slugs) : undefined,
       status ? eq(agentTasks.status, status) : undefined))
     // Fila e execução primeiro (na ordem da fila); depois as finalizadas, das mais recentes.
     .orderBy(
@@ -206,15 +245,15 @@ export async function listTasks(
   return rows.map((r) => toView(r.task, r.project, attachments.get(r.task.id) ?? []));
 }
 
-export async function getTask(ownerId: string, id: string): Promise<TaskView | null> {
+export async function getTask(ownerId: string, id: string, destination: TaskDestination = "vscode", includeMessages = true): Promise<TaskView | null> {
   const [row] = await db
     .select({ task: agentTasks, project: { slug: projects.slug, name: projects.name } })
     .from(agentTasks)
     .innerJoin(projects, eq(projects.id, agentTasks.projectId))
-    .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId)))
+    .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, destination)))
     .limit(1);
   if (!row) return null;
-  const [attachments, messages] = await Promise.all([attachmentsFor([id]), messagesFor(id)]);
+  const [attachments, messages] = await Promise.all([attachmentsFor([id]), includeMessages ? messagesFor(id) : []]);
   return { ...toView(row.task, row.project, attachments.get(id) ?? [], true), messages };
 }
 
@@ -223,11 +262,13 @@ export async function createTask({
   values,
   attachments,
   source,
+  destination = "vscode",
 }: {
   ownerId: string;
   values: CreateTaskValues;
   attachments: NewAttachment[];
   source: string;
+  destination?: TaskDestination;
 }): Promise<ActionResult<TaskView>> {
   const [project] = await db
     .select({ id: projects.id, slug: projects.slug, name: projects.name, active: projects.active })
@@ -247,6 +288,7 @@ export async function createTask({
         title: values.title,
         prompt: values.prompt,
         agent: values.agent,
+        destination,
         branchMode: values.branchMode,
         branch: values.branch || null,
         baseBranch: values.branchMode === "new" ? values.baseBranch || null : null,
@@ -287,13 +329,28 @@ export async function createTask({
  * Reivindica a próxima tarefa da fila dos projetos informados, de forma atômica (duas máquinas nunca pegam a mesma).
  * Não libera uma tarefa cuja branch já está em execução no mesmo projeto.
  */
-export async function claimNextTask(ownerId: string, slugs: string[], runner: string): Promise<TaskView | null> {
-  await reapStaleTasks(ownerId);
+export async function claimNextTask(
+  ownerId: string,
+  slugs: string[],
+  runner: string,
+  destination: TaskDestination = "vscode",
+  agents?: AgentName[],
+  vpsFollowUps = false,
+  nativeSessions = false,
+  publicationDrafts = false,
+): Promise<TaskView | null> {
+  await reapStaleTasks(ownerId, destination);
 
   const claimed = await db.transaction(async (tx) => {
     // Locks de linhas diferentes com SKIP LOCKED não serializam tarefas da mesma branch.
     // Um claim por conta reavalia os conflitos depois que o claim concorrente confirmou o status running.
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${ownerId}, 0))`);
+    if (destination === "vps") {
+      const [running] = await tx.select({ id: agentTasks.id }).from(agentTasks)
+        .where(and(eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, "vps"), eq(agentTasks.status, "running")))
+        .limit(1);
+      if (running) return null;
+    }
     const [next] = await tx
       .select({ id: agentTasks.id })
       .from(agentTasks)
@@ -302,13 +359,19 @@ export async function claimNextTask(ownerId: string, slugs: string[], runner: st
         and(
           eq(agentTasks.ownerId, ownerId),
           eq(agentTasks.status, "queued"),
+          eq(agentTasks.destination, destination),
+          agents ? inArray(agentTasks.agent, agents) : undefined,
+          destination === "vps" && !publicationDrafts ? sql`not exists (
+            select 1 from vps_project_work job where job.task_id = ${agentTasks.id} and job.status = 'drafting'
+          )` : undefined,
           inArray(projects.slug, slugs),
           eq(projects.active, true),
           // Continuação de conversa: a sessão do agente só existe na máquina que executou.
-          sql`(${agentTasks.runner} is null or ${agentTasks.runner} = ${runner})`,
+          sql`(${agentTasks.runner} is null or ${agentTasks.runner} = ${runner} or (${destination === "vps" && vpsFollowUps} and ${agentTasks.runner} = ${vpsFollowUp}))`,
           sql`not exists (
             select 1 from agent_tasks r
             where r.project_id = ${agentTasks.projectId}
+              and r.destination = ${agentTasks.destination}
               and r.status = 'running'
               and (r.branch in (${agentTasks.branch}, ${agentTasks.resultBranch})
                 or r.result_branch in (${agentTasks.branch}, ${agentTasks.resultBranch}))
@@ -322,6 +385,7 @@ export async function claimNextTask(ownerId: string, slugs: string[], runner: st
     if (!next) return null;
 
     const now = new Date();
+    const drafting = destination === "vps" ? await findDrafting(tx, next.id) : undefined;
     const [row] = await tx
       .update(agentTasks)
       .set({
@@ -329,19 +393,21 @@ export async function claimNextTask(ownerId: string, slugs: string[], runner: st
         runner,
         startedAt: now,
         heartbeatAt: now,
-        finishedAt: null,
-        error: null,
-        summary: null,
+        ...(drafting ? {} : { finishedAt: null, error: null, summary: null }),
         logTail: null,
         cancelRequestedAt: null,
       })
       .where(eq(agentTasks.id, next.id))
       .returning();
-    return row;
+    const nativeRun = destination === "vps" && nativeSessions ? await startNativeRun(tx, row, runner, now) : undefined;
+    const repo = drafting && row.changedRepositories?.find(({ workspace }) => workspace?.bindingId === drafting.bindingId);
+    const publicationRevision = repo?.workspace && { folder: repo.path, baseSha: repo.workspace.baseSha, headSha: repo.workspace.headSha };
+    return { id: row.id, nativeRun, publicationDraft: !!drafting, publicationRevision };
   });
 
   if (!claimed) return null;
-  return getTask(ownerId, claimed.id);
+  const task = await getTask(ownerId, claimed.id, destination, !claimed.nativeRun);
+  return task ? { ...task, nativeRun: claimed.nativeRun, publicationDraft: claimed.publicationDraft, publicationRevision: claimed.publicationRevision } : null;
 }
 
 /**
@@ -352,18 +418,26 @@ export async function reportProgress(
   ownerId: string,
   id: string,
   progress: TaskProgress,
+  destination: TaskDestination = "vscode",
 ): Promise<{ cancelRequested: boolean } | null> {
   const final = progress.status !== "running";
   const now = new Date();
 
-  const row = await db.transaction(async (tx) => {
+  const outcomeRow = await db.transaction(async (tx) => {
     const [before] = await tx
-      .select({ plan: agentTasks.plan })
+      .select({ plan: agentTasks.plan, cancelRequestedAt: agentTasks.cancelRequestedAt })
       .from(agentTasks)
-      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.runner, progress.runner), eq(agentTasks.status, "running")))
+      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, destination), eq(agentTasks.runner, progress.runner), eq(agentTasks.status, "running")))
       .limit(1)
       .for("update");
     if (!before) return null;
+    const drafting = destination === "vps" ? await findDrafting(tx, id) : undefined;
+    const received = final && destination === "vps" && before.cancelRequestedAt ? { ...progress, status: "cancelled" as const } : progress;
+    const native = destination === "vps" ? await recordNativeProgress(tx, id, received, now,
+      drafting && final ? (value) => finishPublicationDraft(tx, id, drafting, value, now) : undefined) : null;
+    if (destination === "vps" && !native) return null;
+    const outcome = native?.outcome ?? received;
+    const { status } = outcome;
 
     const [row] = await tx
       .update(agentTasks)
@@ -371,18 +445,19 @@ export async function reportProgress(
         heartbeatAt: now,
         ...(progress.resultBranch ? { resultBranch: progress.resultBranch } : {}),
         ...(progress.logTail !== undefined ? { logTail: progress.logTail } : {}),
-        ...(progress.committed !== undefined ? { committed: progress.committed } : {}),
-        ...(progress.changedRepositories !== undefined ? { changedRepositories: progress.changedRepositories } : {}),
+        ...(!drafting && progress.committed !== undefined ? { committed: progress.committed } : {}),
+        ...(!drafting && progress.changedRepositories !== undefined ? { changedRepositories: progress.changedRepositories } : {}),
         ...(progress.pullRequests !== undefined ? { pullRequests: progress.pullRequests } : {}),
         ...(progress.activity !== undefined ? { activity: progress.activity } : {}),
         ...(progress.sessionId ? { sessionId: progress.sessionId } : {}),
+        ...(destination === "vps" && progress.vpsWorkspace ? { vpsWorkspace: sql`coalesce(${agentTasks.vpsWorkspace}, ${JSON.stringify(progress.vpsWorkspace)}::jsonb)` } : {}),
         ...(progress.plan ? { plan: progress.plan } : {}),
         ...(final
-          ? {
-              status: progress.status,
+          ? drafting ? { status: "done" as const } : {
+              status,
               finishedAt: now,
-              summary: progress.summary ?? null,
-              error: progress.status === "done" ? null : progress.error ?? null,
+              summary: status === "cancelled" && destination === "vps" ? null : progress.summary ?? null,
+              error: status === "failed" || (status === "cancelled" && destination === "vscode") ? progress.error ?? null : null,
             }
           : {}),
       })
@@ -390,6 +465,7 @@ export async function reportProgress(
         and(
           eq(agentTasks.id, id),
           eq(agentTasks.ownerId, ownerId),
+          eq(agentTasks.destination, destination),
           eq(agentTasks.runner, progress.runner),
           eq(agentTasks.status, "running"),
         ),
@@ -403,24 +479,22 @@ export async function reportProgress(
       await tx.insert(agentTaskMessages).values({ taskId: id, role: "plan", content: progress.plan, model: row.planModel, agent: row.agent, createdAt: now });
     }
     if (final) {
-      const content =
-        row.status === "done"
-          ? row.summary || "Concluído."
-          : row.status === "cancelled"
-            ? "Execução cancelada."
-            : `Falhou: ${row.error ?? "erro desconhecido"}`;
+      const content = status === "done" ? outcome.summary || "Concluído."
+        : status === "cancelled" ? "Execução cancelada."
+        : `Falhou: ${outcome.error ?? "erro desconhecido"}`;
       const [lastUser] = await tx.select({ model: agentTaskMessages.model }).from(agentTaskMessages)
         .where(and(eq(agentTaskMessages.taskId, id), eq(agentTaskMessages.role, "user")))
         .orderBy(desc(agentTaskMessages.createdAt)).limit(1);
-      await tx.insert(agentTaskMessages).values({ taskId: id, role: "agent", content,
-        model: lastUser?.model || row.execModel, agent: row.agent, createdAt: new Date(now.getTime() + 1) });
+      await tx.insert(agentTaskMessages).values({ taskId: id, role: "agent", content, vpsSessionId: native?.sessionId,
+        model: native?.model || lastUser?.model || row.execModel, agent: row.agent, createdAt: new Date(now.getTime() + 1) });
     }
 
-    return row;
+    return { row, drafting };
   });
-  if (!row) return null;
+  if (!outcomeRow) return null;
+  const { row, drafting } = outcomeRow;
 
-  if (final && row.status !== "cancelled") {
+  if (final && !drafting && row.status !== "cancelled") {
     const ok = row.status === "done";
     await notify({
       ownerId,
@@ -428,25 +502,38 @@ export async function reportProgress(
       kind: ok ? "task.done" : "task.failed",
       title: ok ? `Tarefa concluída: ${row.title}` : `Tarefa falhou: ${row.title}`,
       body: (ok ? row.summary : row.error)?.slice(0, 300) ?? "",
-      href: `/tasks?task=${row.id}`,
+      href: taskHref(destination, row.id),
     });
   }
 
   return { cancelRequested: !!row.cancelRequestedAt };
 }
 
-export async function runTaskCommand(ownerId: string, id: string, command: TaskCommand): Promise<ActionResult> {
+export async function runTaskCommand(
+  ownerId: string,
+  id: string,
+  command: TaskCommand,
+  destination: TaskDestination = "vscode",
+): Promise<ActionResult> {
   return db.transaction(async (tx) => {
     const [task] = await tx
       .select()
       .from(agentTasks)
-      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId)))
+      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, destination)))
       .limit(1)
       .for("update");
     if (!task) return fail("Tarefa não encontrada");
 
     if (command === "cancel") {
       if (task.status === "queued") {
+        const drafting = destination === "vps" ? await findDrafting(tx, id) : undefined;
+        if (drafting) {
+          await failPublicationDraft(tx, drafting, "A geração da descrição foi cancelada.", new Date());
+          await tx.update(agentTasks).set({ status: "done" }).where(eq(agentTasks.id, id));
+          return { ok: true, data: undefined };
+        }
+        if (destination === "vps") await tx.update(vpsTaskSessions).set({ status: "failed", error: "A abertura da sessão foi cancelada." })
+          .where(and(eq(vpsTaskSessions.taskId, id), eq(vpsTaskSessions.status, "starting")));
         await tx.update(agentTasks).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentTasks.id, id));
       } else if (task.status === "running") {
         // O executor vê o pedido no próximo sinal de vida e interrompe o agente.
@@ -459,6 +546,7 @@ export async function runTaskCommand(ownerId: string, id: string, command: TaskC
 
     if (task.prRequest?.status === "processing" || task.prRequest?.status === "pending") return fail("Finalize ou cancele o pedido de PR antes de executar novamente");
     if (command === "retry") {
+      if (destination === "vps") return fail("Continue a sessão ativa ou use Nova conversa com contexto.");
       if (task.status === "queued" || task.status === "running") return fail("A tarefa ainda está na fila ou em execução");
       const continueOn = task.resultBranch;
       await tx
@@ -499,6 +587,7 @@ export async function runTaskCommand(ownerId: string, id: string, command: TaskC
         and(
           eq(agentTasks.ownerId, ownerId),
           eq(agentTasks.projectId, task.projectId),
+          eq(agentTasks.destination, destination),
           eq(agentTasks.status, "queued"),
           ne(agentTasks.id, id),
           up ? lt(agentTasks.position, task.position) : gt(agentTasks.position, task.position),
@@ -516,19 +605,21 @@ export async function runTaskCommand(ownerId: string, id: string, command: TaskC
   });
 }
 /**
- * Continua a conversa: guarda a mensagem e devolve a tarefa à fila. Só a máquina que tem a sessão do agente
- * (`runner`) pode pegá-la, e ela retoma a mesma sessão, na mesma branch.
+ * Guarda a mensagem e devolve a tarefa à fila. Na extensão, a sessão depende da máquina.
+ * Na VPS, a continuação usa o histórico e o checkout persistente.
  */
 export async function addFollowUp(
   ownerId: string,
   id: string,
-  { content, model, agent, loadContext }: { content: string; model: string; agent?: AgentName; loadContext?: boolean },
+  { content, model, agent, loadContext, sessionId }: { content: string; model: string; agent?: AgentName; loadContext?: boolean; sessionId?: string },
+  destination: TaskDestination = "vscode",
 ): Promise<ActionResult> {
+  if (destination === "vps") return queueNativeFollowUp(ownerId, id, { content, model, agent, sessionId });
   return db.transaction(async (tx) => {
     const [task] = await tx
       .select({ status: agentTasks.status, sessionId: agentTasks.sessionId, resultBranch: agentTasks.resultBranch, agent: agentTasks.agent, prRequest: agentTasks.prRequest })
       .from(agentTasks)
-      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId)))
+      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, destination)))
       .limit(1)
       .for("update");
     if (!task) return fail("Tarefa não encontrada");
@@ -559,8 +650,7 @@ export async function addFollowUp(
       ...(task.resultBranch ? { branchMode: "existing" as const, branch: task.resultBranch } : {}),
       prRequest: null,
       activity: null,
-      // Os modelos eram do agente anterior: valem os do novo (o escolhido agora, ou o padrão da CLI). O `runner` fica:
-      // o código e a branch estão na máquina que executou, então só ela pega a continuação.
+      // Ao trocar de agente, a sessão e os modelos anteriores deixam de valer.
       ...(switching ? { agent, sessionId: null, planModel: null, execModel: model || null } : {}),
     }).where(eq(agentTasks.id, id));
     return { ok: true, data: undefined };
@@ -568,10 +658,10 @@ export async function addFollowUp(
 }
 
 /** Salva correções sem executar: exige tarefa encerrada com erro ou cancelada, sob o mesmo lock do claim. */
-export async function editTask(ownerId: string, id: string, values: EditTaskValues): Promise<ActionResult> {
+export async function editTask(ownerId: string, id: string, values: EditTaskValues, destination: TaskDestination = "vscode"): Promise<ActionResult> {
   return db.transaction(async (tx) => {
     const [task] = await tx.select({ status: agentTasks.status }).from(agentTasks)
-      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId)))
+      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, destination)))
       .limit(1).for("update");
     if (!task) return fail("Tarefa não encontrada");
     if (task.status !== "failed" && task.status !== "cancelled") {
@@ -587,7 +677,7 @@ export async function editTask(ownerId: string, id: string, values: EditTaskValu
 export async function deleteTask(ownerId: string, id: string): Promise<ActionResult> {
   const [row] = await db
     .delete(agentTasks)
-    .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), ne(agentTasks.status, "running"), sql`coalesce(${agentTasks.prRequest}->>'status', '') not in ('pending', 'processing')`))
+    .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, "vscode"), ne(agentTasks.status, "running"), sql`coalesce(${agentTasks.prRequest}->>'status', '') not in ('pending', 'processing')`))
     .returning({ id: agentTasks.id });
   return row ? { ok: true, data: undefined } : fail("Tarefa não encontrada ou em execução");
 }
@@ -602,7 +692,7 @@ export async function clearFinishedTasks(ownerId: string, slugs?: string[]): Pro
     : undefined;
   const rows = await db
     .delete(agentTasks)
-    .where(and(eq(agentTasks.ownerId, ownerId), inArray(agentTasks.status, ["done", "cancelled"]), projectFilter, sql`coalesce(${agentTasks.prRequest}->>'status', '') not in ('pending', 'processing')`))
+    .where(and(eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, "vscode"), inArray(agentTasks.status, ["done", "cancelled"]), projectFilter, sql`coalesce(${agentTasks.prRequest}->>'status', '') not in ('pending', 'processing')`))
     .returning({ id: agentTasks.id });
   return rows.length;
 }
@@ -621,6 +711,7 @@ export async function getAttachment(ownerId: string, taskId: string, attachmentI
         eq(agentTaskAttachments.id, attachmentId),
         eq(agentTaskAttachments.taskId, taskId),
         eq(agentTasks.ownerId, ownerId),
+        eq(agentTasks.destination, "vscode"),
       ),
     )
     .limit(1);

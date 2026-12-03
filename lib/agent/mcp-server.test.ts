@@ -57,7 +57,7 @@ describe("ferramentas de tarefas pelo protocolo MCP", () => {
   });
   it("edita somente o campo enviado preservando modelos e instruções", async () => {
     expect((await call("update_task", { title: "Corrigida" })).isError).toBeFalsy();
-    expect(mocks.editTask).toHaveBeenCalledWith("owner", id, { title: "Corrigida", prompt: "Instruções", agent: "codex", planModel: "planner", execModel: "worker", planFirst: true });
+    expect(mocks.editTask).toHaveBeenCalledWith("owner", id, { title: "Corrigida", prompt: "Instruções", agent: "codex", planModel: "planner", execModel: "worker", planFirst: true }, "vscode");
   });
   it("não permite alterar tarefa de outro projeto", async () => {
     mocks.getTask.mockResolvedValue({ ...task, project: "other" });
@@ -76,12 +76,12 @@ describe("ferramentas de tarefas pelo protocolo MCP", () => {
   });
   it("filtra o status no serviço antes de limitar os resultados", async () => {
     await call("list_tasks", { status: "failed", limit: 10 });
-    expect(mocks.listTasks).toHaveBeenCalledWith("owner", { projects: ["demo"], status: "failed", limit: 10 });
+    expect(mocks.listTasks).toHaveBeenCalledWith("owner", { projects: ["demo"], status: "failed", limit: 10, destination: "vscode" });
   });
   it("continua tarefa e executa comandos usando a conta autenticada", async () => {
     expect((await call("send_task_message", { content: "continue", agent: "claude", loadContext: true })).isError).toBeFalsy();
-    expect(mocks.addFollowUp).toHaveBeenCalledWith("owner", id, { content: "continue", agent: "claude", model: "", loadContext: true });
+    expect(mocks.addFollowUp).toHaveBeenCalledWith("owner", id, { content: "continue", agent: "claude", model: "", loadContext: true }, "vscode");
     await call("task_command", { command: "retry" });
-    expect(mocks.runTaskCommand).toHaveBeenCalledWith("owner", id, "retry");
+    expect(mocks.runTaskCommand).toHaveBeenCalledWith("owner", id, "retry", "vscode");
   });
 });

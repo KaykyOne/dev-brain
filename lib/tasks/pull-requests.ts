@@ -12,7 +12,7 @@ import type { PullRequestJob, TaskPullRequest } from "@/lib/validations/task";
 export async function requestPullRequests(ownerId: string, id: string, repository?: string): Promise<ActionResult<PullRequestJob>> {
   return db.transaction(async (tx) => {
     const [task] = await tx.select().from(agentTasks)
-      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId))).limit(1).for("update");
+      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, "vscode"))).limit(1).for("update");
     if (!task) return fail("Tarefa não encontrada");
     if (task.status !== "done") return fail("Aguarde a conclusão da tarefa");
     if (!task.runner) return fail("A tarefa não tem executor local registrado");
@@ -42,7 +42,7 @@ export type PullRequestUpdate = {
 export async function cancelPullRequestJob(ownerId: string, id: string): Promise<void> {
   await db.transaction(async (tx) => {
     const [task] = await tx.select().from(agentTasks)
-      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId))).limit(1).for("update");
+      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, "vscode"))).limit(1).for("update");
     if (!task?.prRequest || !["pending", "processing"].includes(task.prRequest.status)) return;
     await tx.update(agentTasks).set({ prRequest: { ...task.prRequest, status: "cancelled", updatedAt: new Date().toISOString() } })
       .where(eq(agentTasks.id, id));
@@ -52,7 +52,7 @@ export async function cancelPullRequestJob(ownerId: string, id: string): Promise
 export async function updatePullRequestJob(ownerId: string, id: string, input: PullRequestUpdate): Promise<boolean> {
   return db.transaction(async (tx) => {
     const [task] = await tx.select().from(agentTasks)
-      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId))).limit(1).for("update");
+      .where(and(eq(agentTasks.id, id), eq(agentTasks.ownerId, ownerId), eq(agentTasks.destination, "vscode"))).limit(1).for("update");
     const job = task?.prRequest;
     if (!task || task.status !== "done" || task.runner !== input.runner || !job || job.id !== input.requestId) return false;
     if (input.action === "claim") {

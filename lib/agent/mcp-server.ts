@@ -25,6 +25,8 @@ import { slugify, SLUG_PATTERN } from "@/lib/slug";
 import { addFollowUp, createTask, editTask, getTask, listTasks, runTaskCommand } from "@/lib/tasks/service";
 import { requestPullRequests } from "@/lib/tasks/pull-requests";
 import { createTaskSchema, editTaskSchema, taskCommandSchema, taskMessageSchema, TASK_AGENTS } from "@/lib/validations/task";
+import { preparePublication } from "@/lib/vps-agents/project-work";
+import { getVpsWorkerStatus } from "@/lib/vps-agents/worker";
 import { recordMcpUsage } from "@/lib/usage";
 
 import type { AgentContext } from "./auth";
@@ -79,7 +81,7 @@ const taskEdits = editTaskSchema.extend({
 }).partial();
 
 /** Cria um servidor MCP isolado por requisição. O projeto de cada ferramenta vem do argumento `project`. */
-export function createMcpServer(context: AgentContext) {
+export function createMcpServer(context: Omit<AgentContext, "tokenId"> & { tokenId: string | null }, destination: "vscode" | "vps" = "vscode") {
   const server = new McpServer({ name: "devbrain", version: "0.4.0" }, { instructions: INSTRUCTIONS });
 
   /** Resolve o projeto da conta pelo slug. Desativado ou inexistente vira um erro que orienta o agente. */
@@ -422,7 +424,7 @@ export function createMcpServer(context: AgentContext) {
     {
       title: "Cadastrar tarefa na fila de agentes",
       description:
-        "Cadastra uma tarefa na fila do projeto para a extensão Agent Tasks (VS Code) executar depois, numa branch " +
+        (destination === "vps" ? "Cadastra uma tarefa na fila da VPS, numa branch " : "Cadastra uma tarefa na fila do projeto para a extensão Agent Tasks (VS Code) executar depois, numa branch ") +
         "isolada, com Claude Code ou Codex. Use SOMENTE quando o usuário pedir para criar/cadastrar a tarefa (ex.: você " +
         "planeja e o Codex executa). Nada roda agora: a tarefa fica em `queued`. O `prompt` precisa ser autocontido, " +
         "pois o executor não vê esta conversa: objetivo, arquivos/áreas envolvidos, critérios de aceite e restrições. " +
@@ -461,14 +463,15 @@ export function createMcpServer(context: AgentContext) {
         values: parsed.data,
         attachments: [],
         source: `mcp:${context.tokenName}`,
+        destination,
       });
       if (!result.ok) return error(result.fieldErrors ? Object.values(result.fieldErrors).flat().join(" ") : result.error);
 
       const task = result.data;
       return json({
         task: { id: task.id, title: task.title, agent: task.agent, status: task.status, branchMode: task.branchMode, branch: task.branch },
-        url: `${env.APP_URL}/tasks?task=${task.id}`,
-        next_steps: ["A tarefa está na fila. A extensão Agent Tasks conectada ao DevBrain a executa; acompanhe com get_task."],
+        url: `${env.APP_URL}/${destination === "vps" ? "agents" : "tasks"}?task=${task.id}`,
+        next_steps: [destination === "vps" ? "A tarefa está na fila da VPS. Acompanhe com get_task." : "A tarefa está na fila. A extensão Agent Tasks conectada ao DevBrain a executa; acompanhe com get_task."],
       });
     }),
   );
@@ -486,7 +489,7 @@ export function createMcpServer(context: AgentContext) {
       annotations: { readOnlyHint: true },
     },
     withProject("list_tasks", async (project, { status, limit }) => {
-      const all = await listTasks(context.ownerId, { projects: [project.slug], status, limit: limit ?? 30 });
+      const all = await listTasks(context.ownerId, { projects: [project.slug], status, limit: limit ?? 30, destination });
       const tasks = all
         .map((task) => ({
           id: task.id,
@@ -506,15 +509,28 @@ export function createMcpServer(context: AgentContext) {
     "request_task_pull_requests",
     {
       title: "Gerar PRs da tarefa",
-      description: "Somente quando o usuário pedir: solicita um PR por repositório alterado à extensão que executou a tarefa. " +
+      description: destination === "vps"
+        ? "Somente quando o usuário pedir, prepara o texto do PR para um repositório alterado. O push depende da confirmação no painel Agentes."
+        : "Somente quando o usuário pedir: solicita um PR por repositório alterado à extensão que executou a tarefa. " +
         "Usa os textos preparados pelo agente e a conta configurada pelo usuário na extensão. " +
         "Não altera contas nem autoriza push: a extensão pede confirmação ao usuário quando necessário. Consulte get_task para acompanhar.",
-      inputSchema: { project: projectArg, id: z.uuid() },
+      inputSchema: { project: projectArg, id: z.uuid(), repository: z.string().max(200).optional() },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    withProject("request_task_pull_requests", async (project, { id }) => {
-      const task = await getTask(context.ownerId, id);
+    withProject("request_task_pull_requests", async (project, { id, repository }) => {
+      const task = await getTask(context.ownerId, id, destination);
       if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
+      if (destination === "vps") {
+        const revisions = task.changedRepositories?.filter(({ workspace, path }) => workspace && (!repository || path === repository)) ?? [];
+        const [revision] = revisions;
+        if (!revision?.workspace) return error("A tarefa não tem repositório vinculado com alterações para revisar.");
+        if (revisions.length > 1) return error(`Informe o repositório: ${revisions.map(({ path }) => path).join(", ")}.`);
+        const worker = await getVpsWorkerStatus(context.ownerId);
+        if (!worker.online || !worker.followUps) return error("O executor da VPS está indisponível para gerar o PR.");
+        const result = await preparePublication(context.ownerId, id, revision.workspace.bindingId, worker.agents);
+        return result.ok ? json({ prepared: 1, message: "A descrição foi solicitada na conversa da tarefa. Revise e confirme o push no painel Agentes." })
+          : error(result.error);
+      }
       const result = await requestPullRequests(context.ownerId, id);
       return result.ok ? json({ job: result.data, message: "Pedido enviado à extensão. Confirmações de push aparecem no VS Code." }) : error(result.error);
     }),
@@ -529,7 +545,7 @@ export function createMcpServer(context: AgentContext) {
       annotations: { readOnlyHint: true },
     },
     withProject("get_task", async (project, { id }) => {
-      const task = await getTask(context.ownerId, id);
+      const task = await getTask(context.ownerId, id, destination);
       if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
 
       // Log bruto e id de sessão são detalhes do executor.
@@ -548,7 +564,7 @@ export function createMcpServer(context: AgentContext) {
     withProject("update_task", async (project, args) => {
       const { id } = args;
       const changes = taskEdits.strip().parse(args);
-      const task = await getTask(context.ownerId, id);
+      const task = await getTask(context.ownerId, id, destination);
       if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
       if (!Object.keys(changes).length) return error("Informe ao menos um campo para alterar.");
       const parsed = editTaskSchema.safeParse({
@@ -557,7 +573,7 @@ export function createMcpServer(context: AgentContext) {
         ...changes,
       });
       if (!parsed.success) return error(z.prettifyError(parsed.error));
-      const result = await editTask(context.ownerId, id, parsed.data);
+      const result = await editTask(context.ownerId, id, parsed.data, destination);
       return result.ok ? json({ ok: true, id }) : error(result.error);
     }),
   );
@@ -571,9 +587,11 @@ export function createMcpServer(context: AgentContext) {
       inputSchema: { project: projectArg, id: z.uuid(), ...taskCommandSchema.shape },
     },
     withProject("task_command", async (project, { id, command }) => {
-      const task = await getTask(context.ownerId, id);
+      const task = await getTask(context.ownerId, id, destination);
       if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
-      const result = await runTaskCommand(context.ownerId, id, command);
+      const result = destination === "vps" && command === "retry"
+        ? await addFollowUp(context.ownerId, id, { content: task.prompt, model: "" }, destination)
+        : await runTaskCommand(context.ownerId, id, command, destination);
       return result.ok ? json({ ok: true, id, command }) : error(result.error);
     }),
   );
@@ -582,17 +600,19 @@ export function createMcpServer(context: AgentContext) {
     "send_task_message",
     {
       title: "Continuar tarefa",
-      description: "Envia uma mensagem para continuar uma tarefa encerrada na mesma máquina e branch. " +
+      description: destination === "vps"
+        ? "Envia uma mensagem para continuar uma tarefa encerrada no mesmo checkout da VPS."
+        : "Envia uma mensagem para continuar uma tarefa encerrada na mesma máquina e branch. " +
         "Retoma a sessão do agente; com agent diferente, abre uma sessão nova e loadContext leva o contexto anterior.",
       inputSchema: { project: projectArg, id: z.uuid(), ...taskMessageSchema.shape },
     },
     withProject("send_task_message", async (project, args) => {
       const { id } = args;
-      const task = await getTask(context.ownerId, id);
+      const task = await getTask(context.ownerId, id, destination);
       if (!task || task.project !== project.slug) return error("Tarefa não encontrada.");
       const parsed = taskMessageSchema.safeParse(args);
       if (!parsed.success) return error(z.prettifyError(parsed.error));
-      const result = await addFollowUp(context.ownerId, id, parsed.data);
+      const result = await addFollowUp(context.ownerId, id, parsed.data, destination);
       return result.ok ? json({ ok: true, id, status: "queued" }) : error(result.error);
     }),
   );
