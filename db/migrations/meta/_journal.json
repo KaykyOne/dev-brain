@@ -127,6 +127,90 @@
       "when": 1795388697394,
       "tag": "0017_classy_glorian",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796064492057,
+      "tag": "0018_task-destination",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796065792050,
+      "tag": "0019_vps-agent-worker",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796129977270,
+      "tag": "0020_visual-agent-connections",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796133802236,
+      "tag": "0021_vps-github-profiles",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796211495932,
+      "tag": "0022_vps-agent-usage",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796212572753,
+      "tag": "0023_project-workspaces",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796213961019,
+      "tag": "0024_vps-explorer-publication",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796218312064,
+      "tag": "0025_vps-task-conversations",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796219166815,
+      "tag": "0026_vps-static-review",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796230663730,
+      "tag": "0027_vps-task-diffs",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1796296464311,
+      "tag": "0028_vps-native-sessions",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1796300971957,
+      "tag": "0029_vps-branch-names",
+      "breakpoints": true
     }
   ]
 }

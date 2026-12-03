@@ -53,8 +53,53 @@ export const proposalStatus = pgEnum("proposal_status", [
 
 export const taskStatus = pgEnum("task_status", ["queued", "running", "done", "failed", "cancelled"]);
 export const taskAgent = pgEnum("task_agent", ["claude", "codex"]);
+export const taskDestination = pgEnum("task_destination", ["vscode", "vps"]);
 export const taskBranchMode = pgEnum("task_branch_mode", ["new", "existing"]);
 export const taskMessageRole = pgEnum("task_message_role", ["user", "agent", "plan"]);
+
+export const vpsAgentWorkers = pgTable("vps_agent_workers", {
+  ownerId: uuid("owner_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  agents: jsonb("agents").$type<Record<"codex" | "claude", boolean>>().notNull(),
+  projects: jsonb("projects").$type<string[]>().notNull(),
+  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }).notNull(),
+  workspace: boolean("workspace").notNull().default(false),
+  projectWork: boolean("project_work").notNull().default(false),
+  followUps: boolean("follow_ups").notNull().default(false),
+  staticReview: boolean("static_review").notNull().default(false),
+});
+
+export const vpsAgentConnections = pgTable("vps_agent_connections", {
+  ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  agent: taskAgent("agent").notNull(),
+  id: uuid("id").notNull(),
+  command: text("command").$type<"login" | "logout">().notNull(),
+  status: text("status").$type<"queued" | "running" | "done" | "failed" | "cancelled">().notNull(),
+  runner: text("runner"),
+  url: text("url"),
+  deviceCode: text("device_code"),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, (table) => [primaryKey({ columns: [table.ownerId, table.agent] })]);
+
+export const vpsAgentUsage = pgTable("vps_agent_usage", {
+  ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  agent: taskAgent("agent").notNull(),
+  requestId: uuid("request_id").notNull(),
+  status: text("status").$type<"queued" | "running" | "ready" | "failed">().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  sample: jsonb("sample").$type<import("@/lib/validations/agent-usage").AgentUsageSample>(),
+}, (table) => [primaryKey({ columns: [table.ownerId, table.agent] })]);
+
+export const vpsGithubProfiles = pgTable("vps_github_profiles", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  label: text("label").notNull(),
+  login: text("login"),
+  status: text("status").$type<"queued" | "connecting" | "connected" | "refresh" | "disconnect" | "disconnected" | "failed">().notNull(),
+  deviceCode: text("device_code"),
+  repositories: jsonb("repositories").$type<{ name: string; branch: string; private: boolean }[]>().notNull().default([]),
+  runner: text("runner"),
+  startedAt: timestamp("started_at", { withTimezone: true }),
+}, (table) => [index("vps_github_profiles_owner_idx").on(table.ownerId)]);
 
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
   dataType: () => "bytea",
@@ -88,6 +133,7 @@ export const projects = pgTable(
     // Caminho do projeto dentro do repositório, relativo à raiz (ex.: devbrain/projects/meu-projeto).
     repositoryPath: text("repository_path"),
     defaultBranch: text("default_branch").notNull().default("main"),
+    vpsPrompt: text("vps_prompt").notNull().default(""),
     // Projeto desativado: o MCP avisa o agente para reativá-lo em vez de atender as ferramentas.
     active: boolean("active").notNull().default(true),
     syncStatus: syncStatus("sync_status").notNull().default("never"),
@@ -96,6 +142,24 @@ export const projects = pgTable(
   },
   (table) => [index("projects_owner_id_idx").on(table.ownerId)],
 );
+
+export const vpsGithubRepositories = pgTable("vps_github_repositories", {
+  projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+  id: uuid("id").defaultRandom().primaryKey(),
+  profileId: uuid("profile_id").notNull().references(() => vpsGithubProfiles.id, { onDelete: "cascade" }),
+  repository: text("repository").notNull(),
+  branch: text("branch").notNull(),
+  folder: text("folder").notNull(),
+  status: text("status").$type<"queued" | "preparing" | "ready" | "failed">().notNull(),
+  runner: text("runner"),
+}, (table) => [unique("vps_github_project_folder_key").on(table.projectId, table.folder)]);
+
+export const vpsWorkspaceFiles = pgTable("vps_workspace_files", {
+  projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+  path: text("path").notNull(),
+  content: bytea("content").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [primaryKey({ columns: [table.projectId, table.path] })]);
 
 // Apenas metadados: o conteúdo dos arquivos vive no Git.
 export const contextFiles = pgTable(
@@ -314,8 +378,7 @@ export const aiSettings = pgTable("ai_settings", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
-// Tarefas executadas por agentes (Claude Code, Codex) na máquina do usuário, pela extensão Agent Tasks do VS Code.
-// O painel e a extensão cadastram; a extensão reivindica (claim) a próxima da fila, executa e reporta o resultado.
+// Tarefas para Claude Code e Codex. O destino identifica qual fila o executor pode reivindicar.
 export const agentTasks = pgTable(
   "agent_tasks",
   {
@@ -329,6 +392,7 @@ export const agentTasks = pgTable(
     title: text("title").notNull(),
     prompt: text("prompt").notNull(),
     agent: taskAgent("agent").notNull().default("claude"),
+    destination: taskDestination("destination").notNull().default("vscode"),
     // new: cria a branch (nome em `branch`, ou nulo para a IA sugerir) a partir de `baseBranch`. existing: usa `branch`.
     branchMode: taskBranchMode("branch_mode").notNull().default("new"),
     branch: text("branch"),
@@ -342,8 +406,10 @@ export const agentTasks = pgTable(
     runner: text("runner"),
     // Branch em que o trabalho ficou (pode ter sido renomeada pela IA).
     resultBranch: text("result_branch"),
+    vpsBranchName: text("vps_branch_name"),
     // Nulo nas tarefas de executores antigos, que ainda não reportavam os repositórios.
     changedRepositories: jsonb("changed_repositories").$type<ChangedRepository[]>(),
+    vpsWorkspace: jsonb("vps_workspace").$type<import("@/lib/validations/task").VpsWorkspace>(),
     pullRequests: jsonb("pull_requests").$type<import("@/lib/validations/task").TaskPullRequest[]>(),
     prRequest: jsonb("pr_request").$type<import("@/lib/validations/task").PullRequestJob>(),
     activity: jsonb("activity").$type<import("@/lib/validations/task").ExecutionActivity>(),
@@ -372,6 +438,61 @@ export const agentTasks = pgTable(
   ],
 );
 
+export const vpsTaskSessions = pgTable("vps_task_sessions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  taskId: uuid("task_id").notNull().references(() => agentTasks.id, { onDelete: "cascade" }),
+  agent: taskAgent("agent").notNull(),
+  model: text("model"),
+  nativeId: uuid("native_id"),
+  status: text("status").$type<"active" | "archived" | "compacting" | "starting" | "failed">().notNull(),
+  compactedContext: text("compacted_context"),
+  legacy: boolean("legacy").notNull().default(false),
+  error: text("error"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  lastInteractionAt: timestamp("last_interaction_at", { withTimezone: true }),
+}, (table) => [
+  uniqueIndex("vps_task_sessions_active_key").on(table.taskId).where(sql`${table.status} = 'active'`),
+  uniqueIndex("vps_task_sessions_compacting_key").on(table.taskId).where(sql`${table.status} = 'compacting'`),
+  uniqueIndex("vps_task_sessions_native_key").on(table.agent, table.nativeId),
+  index("vps_task_sessions_task_idx").on(table.taskId, table.createdAt),
+]);
+
+export const vpsTaskRuns = pgTable("vps_task_runs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  taskId: uuid("task_id").notNull().references(() => agentTasks.id, { onDelete: "cascade" }),
+  sessionId: uuid("session_id").notNull().references(() => vpsTaskSessions.id, { onDelete: "cascade" }),
+  runner: text("runner").notNull(),
+  status: taskStatus("status").notNull(),
+  model: text("model"),
+  usage: jsonb("usage").$type<import("@/lib/validations/vps-session").TokenUsage>(),
+  promptChars: integer("prompt_chars"),
+  logTail: text("log_tail"),
+  error: text("error"),
+  summary: text("summary"),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+}, (table) => [
+  index("vps_task_runs_task_idx").on(table.taskId, table.startedAt),
+  uniqueIndex("vps_task_runs_running_key").on(table.taskId).where(sql`${table.status} = 'running'`),
+]);
+
+export const vpsProjectWork = pgTable("vps_project_work", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  bindingId: uuid("binding_id").notNull(),
+  taskId: uuid("task_id").references(() => agentTasks.id, { onDelete: "cascade" }),
+  kind: text("kind").$type<"tree" | "file" | "diff" | "patch" | "pr">().notNull(),
+  status: text("status").$type<import("@/lib/validations/vps-project-work").ProjectWorkStatus>().notNull(),
+  path: text("path").notNull().default(""),
+  runner: text("runner"),
+  result: jsonb("result").$type<import("@/lib/validations/vps-project-work").ProjectWorkResult>(),
+  error: text("error"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex("vps_project_work_task_binding_key").on(table.taskId, table.bindingId).where(sql`${table.kind} = 'pr'`),
+  index("vps_project_work_owner_status_idx").on(table.ownerId, table.status, table.updatedAt),
+]);
+
 // Arquivos anexados às instruções da tarefa (imagens, logs, specs). Guardados no banco: são poucos e pequenos.
 export const agentTaskAttachments = pgTable(
   "agent_task_attachments",
@@ -398,6 +519,7 @@ export const agentTaskMessages = pgTable(
     taskId: uuid("task_id")
       .notNull()
       .references(() => agentTasks.id, { onDelete: "cascade" }),
+    vpsSessionId: uuid("vps_session_id").references(() => vpsTaskSessions.id, { onDelete: "cascade" }),
     role: taskMessageRole("role").notNull(),
     content: text("content").notNull(),
     // Continuação: modelo pedido pelo usuário. Resposta: modelo que respondeu (quando conhecido).
@@ -408,7 +530,7 @@ export const agentTaskMessages = pgTable(
     loadContext: boolean("load_context").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index("agent_task_messages_task_created_idx").on(table.taskId, table.createdAt)],
+  (table) => [index("agent_task_messages_task_created_idx").on(table.taskId, table.createdAt), index("agent_task_messages_vps_session_idx").on(table.vpsSessionId, table.createdAt)],
 );
 
 export type AgentTask = typeof agentTasks.$inferSelect;

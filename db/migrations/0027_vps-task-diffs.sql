@@ -1,0 +1,2 @@
+ALTER TABLE "vps_project_work" DROP CONSTRAINT "vps_project_work_task_binding_key";--> statement-breakpoint
+CREATE UNIQUE INDEX "vps_project_work_task_binding_key" ON "vps_project_work" USING btree ("task_id","binding_id") WHERE "vps_project_work"."kind" = 'pr';
