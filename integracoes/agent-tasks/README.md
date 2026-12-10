@@ -677,3 +677,57 @@ claro ou escuro do VS Code.
 <div align="center">
 <sub>Feito para uso com o <b>DevBrain</b> · licença MIT</sub>
 </div>
+
+## Pull requests e conta GitHub
+
+Use **Agent Tasks: Escolher conta GitHub do projeto** (também no menu da fila ou no chat) para escolher entre as contas
+já autenticadas no `gh`. A conta é salva por projeto e host no estado local do VS Code. O agente/MCP não tem ferramenta
+para trocá-la. Não há `gh auth switch`: cada operação usa a credencial da conta escolhida só no subprocesso.
+
+Ao concluir a tarefa, o agente prepara o título e a descrição de um PR para cada repositório alterado, seguindo suas
+skills e templates. A preparação é feita na mesma execução, sem adicionar assinatura ou menção à assistência de IA.
+Revise os textos na conversa e clique em **Gerar PRs**. O painel do DevBrain e a ferramenta MCP
+`request_task_pull_requests` também podem solicitar a publicação à extensão da máquina original.
+
+A extensão consulta a branch no origin e pergunta antes de enviar uma branch nova ou commits ainda não publicados.
+Sem confirmação não há push. O push não usa force, e o PR usa `--head` explícito para impedir push implícito do `gh`.
+A conta escolhida também é usada no push HTTPS, mesmo que o origin use SSH, sem alterar o remote.
+PRs abertos são reutilizados e seus textos atualizados; falhas parciais ficam registradas por repositório.
+Se a branch mudou desde a geração do texto, continue a tarefa para atualizar os textos antes de publicar.
+
+## Entendendo o tempo da tarefa
+
+O chat mostra as fases de espera, preparação, configuração do worktree, planejamento, execução do agente,
+finalização e sincronização, com tempo por fase e atividade recente de comandos/ferramentas. A ausência de eventos
+não significa que o agente travou: ele pode estar aguardando o modelo ou uma ferramenta. O log bruto fica recolhido.
+
+A extensão reduz atualizações de estado repetidas por evento de sessão, agrupa a atividade, evita buscar detalhes
+remotos enquanto a tarefa está executando localmente e preserva a sessão entre planejamento e execução inclusive quando
+o modelo de execução é diferente. Planejamento em modelo separado continua sendo uma etapa adicional; worktrees novos também podem exigir
+configuração de dependências. As fases permitem comparar esses custos com a CLI usando o mesmo modelo e opções.
+
+As consultas auxiliares de modelos e limites de uso só iniciam quando você abre os formulários ou o menu de limites, respectivamente; abrir a fila ou o chat não inicia essas CLIs em paralelo com a tarefa.
+
+### Preparação em tarefas antigas e recuperação de cópias
+
+Quando faltam os textos de PR, o botão oferece uma rodada somente de leitura das branches registradas na tarefa.
+Essa preparação consulta referências Git explícitas nos repositórios originais: não restaura worktrees, não troca
+checkouts, não faz commits nem roda testes novamente. A sessão de implementação permanece disponível.
+Se uma preparação anterior falhou, abra a conversa e use **Gerar PRs** para tentar novamente apenas os textos.
+
+Continuações normais também preservam diretórios remanescentes de worktrees removidos (por exemplo, uma pasta `temp`
+deixada por um container). Se o caminho estiver ocupado e não corresponder ao worktree esperado, a extensão cria uma
+cópia com nome novo e mantém a pasta anterior e seus arquivos intactos.
+
+### Escolher destino e tentar novamente
+
+Ao gerar um PR novo, a extensão lista as branches publicadas no GitHub e pede o destino de cada repositório.
+A branch de origem não aparece entre os destinos. A conta do projeto e a direção origem → destino aparecem na seleção.
+A sugestão do agente serve somente para ordenar a lista; a escolha final é do usuário.
+
+Antes de publicar, são validados a existência da branch de destino, os commits a incluir e a presença da branch de
+origem no GitHub. Se o destino não existir ou já contiver todos os commits, o erro é mostrado antes de criar o PR.
+
+Em cada repositório com erro, **Escolher destino e tentar novamente** permite corrigir a seleção e repetir a publicação,
+sem executar a tarefa de novo nem gerar os textos outra vez. O botão **Tentar PRs novamente** repete as pendências da
+tarefa e preserva os PRs que já foram publicados nessa revisão. Cancelar a seleção não bloqueia uma nova tentativa.
