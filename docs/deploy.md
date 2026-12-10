@@ -64,6 +64,14 @@ automático. Os comandos estão em [AUTODEPLOY.md](../AUTODEPLOY.md). O `deploy.
 
 Depois de um deploy que muda o executor, recrie o worker (veja [agentes-vps.md → Operação](agentes-vps.md#operação)).
 
+### Downloads do executor
+
+O navegador e o worker usam o mesmo endpoint, `/api/agents/project-download`, sob o prefixo de `APP_URL`. Os dois pedidos
+precisam chegar à mesma instância do app. O deploy padrão roda uma instância.
+
+Se usar nginx, configure a rota de download para aceitar o tamanho dos artefatos, usar HTTP 1.1 com o upstream e encaminhar
+o corpo em streaming (`proxy_request_buffering off`). Defina `proxy_read_timeout` acima de 75 segundos para aguardar o executor.
+
 ## Logs
 
 Tudo é gravado na tabela `app_logs` e aparece na página **Logs**, com filtro por nível, busca e stack:
