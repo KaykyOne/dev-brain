@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { vpsAllocationSchema } from "./vps-host";
+import { resourceSampleSchema } from "./vps-execution";
 
 export const nativeSessionId = z.string().uuid();
 export const tokenUsageSchema = z.object({
@@ -15,5 +17,8 @@ export const nativeRunProgress = z.object({
   nativeId: nativeSessionId.optional(),
   model: z.string().max(100).optional(),
   usage: tokenUsageSchema.optional(),
+  planningUsage: tokenUsageSchema.optional(),
+  resourceSample: resourceSampleSchema.optional(),
+  resourceLimits: vpsAllocationSchema.optional(),
   promptChars: z.int().nonnegative().optional(),
 });

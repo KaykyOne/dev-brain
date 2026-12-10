@@ -64,9 +64,24 @@ export const vpsAgentWorkers = pgTable("vps_agent_workers", {
   heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }).notNull(),
   workspace: boolean("workspace").notNull().default(false),
   projectWork: boolean("project_work").notNull().default(false),
+  repositoryFiles: boolean("repository_files").notNull().default(false),
   followUps: boolean("follow_ups").notNull().default(false),
   staticReview: boolean("static_review").notNull().default(false),
 });
+
+export const vpsHostSamples = pgTable("vps_host_samples", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  recordedAt: timestamp("recorded_at", { withTimezone: true }).defaultNow().notNull(),
+  sample: jsonb("sample").$type<import("@/lib/validations/vps-host").VpsHostSample>().notNull(),
+}, (table) => [index("vps_host_samples_owner_time_idx").on(table.ownerId, table.recordedAt)]);
+
+export const vpsAllocationChanges = pgTable("vps_allocation_changes", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  changedAt: timestamp("changed_at", { withTimezone: true }).defaultNow().notNull(),
+  allocation: jsonb("allocation").$type<import("@/lib/validations/vps-host").VpsAllocation>().notNull(),
+}, (table) => [index("vps_allocation_owner_time_idx").on(table.ownerId, table.changedAt)]);
 
 export const vpsAgentConnections = pgTable("vps_agent_connections", {
   ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
@@ -134,6 +149,7 @@ export const projects = pgTable(
     repositoryPath: text("repository_path"),
     defaultBranch: text("default_branch").notNull().default("main"),
     vpsPrompt: text("vps_prompt").notNull().default(""),
+    vpsSettings: jsonb("vps_settings").$type<import("@/lib/validations/vps-execution").VpsSettings>(),
     // Projeto desativado: o MCP avisa o agente para reativá-lo em vez de atender as ferramentas.
     active: boolean("active").notNull().default(true),
     syncStatus: syncStatus("sync_status").notNull().default("never"),
@@ -146,11 +162,11 @@ export const projects = pgTable(
 export const vpsGithubRepositories = pgTable("vps_github_repositories", {
   projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
   id: uuid("id").defaultRandom().primaryKey(),
-  profileId: uuid("profile_id").notNull().references(() => vpsGithubProfiles.id, { onDelete: "cascade" }),
+  profileId: uuid("profile_id").references(() => vpsGithubProfiles.id, { onDelete: "cascade" }),
   repository: text("repository").notNull(),
   branch: text("branch").notNull(),
   folder: text("folder").notNull(),
-  status: text("status").$type<"queued" | "preparing" | "ready" | "failed">().notNull(),
+  status: text("status").$type<"queued" | "preparing" | "ready" | "failed" | "deleting" | "deleteFailed">().notNull(),
   runner: text("runner"),
 }, (table) => [unique("vps_github_project_folder_key").on(table.projectId, table.folder)]);
 
@@ -407,6 +423,7 @@ export const agentTasks = pgTable(
     // Branch em que o trabalho ficou (pode ter sido renomeada pela IA).
     resultBranch: text("result_branch"),
     vpsBranchName: text("vps_branch_name"),
+    vpsSettings: jsonb("vps_settings").$type<import("@/lib/validations/vps-execution").VpsSettings>(),
     // Nulo nas tarefas de executores antigos, que ainda não reportavam os repositórios.
     changedRepositories: jsonb("changed_repositories").$type<ChangedRepository[]>(),
     vpsWorkspace: jsonb("vps_workspace").$type<import("@/lib/validations/task").VpsWorkspace>(),
@@ -466,6 +483,9 @@ export const vpsTaskRuns = pgTable("vps_task_runs", {
   model: text("model"),
   usage: jsonb("usage").$type<import("@/lib/validations/vps-session").TokenUsage>(),
   promptChars: integer("prompt_chars"),
+  planningUsage: jsonb("planning_usage").$type<import("@/lib/validations/vps-session").TokenUsage>(),
+  resourceSamples: jsonb("resource_samples").$type<import("@/lib/validations/vps-execution").ResourceSample[]>(),
+  resourceLimits: jsonb("resource_limits").$type<import("@/lib/validations/vps-host").VpsAllocation>(),
   logTail: text("log_tail"),
   error: text("error"),
   summary: text("summary"),
@@ -481,7 +501,7 @@ export const vpsProjectWork = pgTable("vps_project_work", {
   ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   bindingId: uuid("binding_id").notNull(),
   taskId: uuid("task_id").references(() => agentTasks.id, { onDelete: "cascade" }),
-  kind: text("kind").$type<"tree" | "file" | "diff" | "patch" | "pr">().notNull(),
+  kind: text("kind").$type<"tree" | "file" | "size" | "download" | "taskTree" | "taskDownload" | "diff" | "patch" | "pr">().notNull(),
   status: text("status").$type<import("@/lib/validations/vps-project-work").ProjectWorkStatus>().notNull(),
   path: text("path").notNull().default(""),
   runner: text("runner"),

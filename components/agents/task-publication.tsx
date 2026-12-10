@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 
 import { MarkdownPreview } from "@/components/markdown/markdown-preview";
+import { CopyButton } from "@/components/mcp/copy-button";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import type { ProjectWorkResult, ProjectWorkStatus } from "@/lib/validations/vps-project-work";
@@ -36,7 +37,14 @@ export function TaskPublication({ taskId, bindingId, job, workerIssue, branchNam
   }
 
   if (job?.status === "done" && job.result?.type === "published") {
-    return <a className="inline-flex items-center gap-1.5 underline underline-offset-4" href={job.result.url} target="_blank" rel="noreferrer"><GitPullRequest className="size-3.5" /> Ver PR no GitHub</a>;
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <a className="inline-flex items-center gap-1.5 underline underline-offset-4" href={job.result.url} target="_blank" rel="noreferrer">
+          <GitPullRequest className="size-3.5" /> Ver PR no GitHub
+        </a>
+        <CopyButton value={job.result.url} label="Copiar link" />
+      </div>
+    );
   }
   if (job?.status === "drafting") {
     return <p role="status" className="text-xs text-muted-foreground">Gerando a descrição na conversa da tarefa…</p>;

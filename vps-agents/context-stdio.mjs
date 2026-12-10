@@ -4,14 +4,14 @@ import { createInterface } from "node:readline";
 import { runWorkspaceTool, workspaceTools } from "./context-workspace.mjs";
 
 const workspaceRoot = process.argv[2];
-const readOnly = process.argv[3] === "read-only";
-const publicationDiff = readOnly ? { path: process.argv[4], base: process.argv[5], head: process.argv[6] } : undefined;
+const readOnly = ["planning", "read-only"].includes(process.argv[3]);
+const publicationDiff = process.argv[3] === "read-only" ? { path: process.argv[4], base: process.argv[5], head: process.argv[6] } : undefined;
 const workspaceReads = new Set(["workspace_list", "workspace_search", "workspace_read", "workspace_review"]);
 const exposedWorkspaceTools = readOnly ? workspaceTools.filter(({ name }) => workspaceReads.has(name)) : workspaceTools;
 
 function call(operation) {
   return new Promise((resolve, reject) => {
-    const req = request({ socketPath: "/devbrain-context/context.sock", method: "POST", timeout: operation.name === "workspace_commit" ? 60_000 : 12_000, agent: false }, async (res) => {
+    const req = request({ socketPath: "/devbrain-context/context.sock", method: "POST", timeout: operation.name === "workspace_run_python" ? 68_000 : operation.name === "workspace_commit" ? 60_000 : 12_000, agent: false }, async (res) => {
       try {
         if (res.statusCode !== 200) throw new Error();
         const parts = [];

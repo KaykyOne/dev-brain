@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 
 import { db } from "@/db";
 import { agentTaskMessages, vpsTaskRuns, vpsTaskSessions, type AgentTask } from "@/db/schema";
@@ -49,7 +49,13 @@ export async function recordNativeProgress(tx: TaskTransaction, taskId: string, 
   const model = reported.model || run.model;
   await tx.update(vpsTaskRuns).set({
     model, status, logTail: progress.logTail,
-    usage: reported.usage, promptChars: reported.promptChars,
+    usage: reported.usage, planningUsage: reported.planningUsage, resourceLimits: reported.resourceLimits,
+    resourceSamples: reported.resourceSample ? sql`case when
+      coalesce((${vpsTaskRuns.resourceSamples}->-1->>'at')::bigint, 0) < ${reported.resourceSample.at}
+      and coalesce(jsonb_array_length(${vpsTaskRuns.resourceSamples}), 0) < 1500
+      then coalesce(${vpsTaskRuns.resourceSamples}, '[]'::jsonb) || ${JSON.stringify([reported.resourceSample])}::jsonb
+      else ${vpsTaskRuns.resourceSamples} end` : undefined,
+    promptChars: reported.promptChars,
     ...(status !== "running" ? { summary: outcome.summary ?? null, error: outcome.error ?? null, finishedAt: now } : {}),
   }).where(eq(vpsTaskRuns.id, run.id));
   if (run.sessionStatus === "starting" && reported.nativeId) {

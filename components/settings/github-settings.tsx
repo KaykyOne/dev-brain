@@ -6,6 +6,7 @@ import { WorkspaceFiles } from "@/components/settings/workspace-files";
 import { CopyButton } from "@/components/mcp/copy-button";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { DEFAULT_VPS_PROMPT, VPS_PROMPT_LIMIT } from "@/lib/vps-agents/instructions";
@@ -21,7 +22,8 @@ type Action =
   | { action: "add"; label: string }
   | { action: "connect" | "cancel" | "refresh" | "disconnect"; id: string }
   | { action: "bind"; projectId: string; id?: string; profileId: string; repository: string; branch: string; folder: string }
-  | { action: "unbind"; projectId: string; id: string };
+  | { action: "clonePublic"; projectId: string; url: string; branch: string; folder: string }
+  | { action: "deleteRepository" | "retryClone"; projectId: string; id: string };
 
 const endpoint = () => apiUrl("/api/agents/github");
 const selectClass = "h-8 w-full rounded-lg border border-input bg-background px-2.5 text-sm focus-visible:outline-2 focus-visible:outline-ring";
@@ -30,7 +32,11 @@ const accountStatus: Record<GithubProfile["status"], string> = {
   refresh: "Atualizando repositórios", disconnect: "Desconectando", disconnected: "Desconectado",
   failed: "Falha na conexão. Confira a conta e tente novamente.",
 };
-const bindingStatus = { queued: "Aguardando executor", preparing: "Clonando", ready: "Pronto para tarefas", failed: "Falha no clone. Confira o acesso e a branch." };
+const bindingStatus = {
+  queued: "Aguardando executor", preparing: "Clonando", ready: "Pronto para tarefas",
+  failed: "Falha no clone. Confira o acesso e a branch.",
+  deleting: "Exclusão solicitada na VPS", deleteFailed: "Falha ao excluir o clone. Tente novamente.",
+};
 
 export function GithubSettings({ initial, projectId }: { initial: Snapshot; projectId?: string }) {
   const [data, setData] = useState(initial);
@@ -164,7 +170,7 @@ export function GithubSettings({ initial, projectId }: { initial: Snapshot; proj
             return (
               <div key={binding.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3 text-sm">
                 <div>
-                  <p className="font-medium"><code>{binding.folder}/</code> · {binding.repository} · {binding.branch}</p>
+                  <p className="font-medium"><code>{binding.folder}/</code> · {binding.repository}{binding.branch && " · " + binding.branch}</p>
                   <p className="text-muted-foreground">
                     {account?.label && `${account.label} · `}
                     {binding.status === "ready" && account && !["connected", "refresh"].includes(account.status)
@@ -173,16 +179,27 @@ export function GithubSettings({ initial, projectId }: { initial: Snapshot; proj
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <Button variant="outline" disabled={pending} onClick={() => setEditingId(binding.id)}>Editar</Button>
-                  <Button variant="outline" disabled={pending} onClick={() => void send({ action: "unbind", projectId: selected.id, id: binding.id })}>Desvincular</Button>
+                  {binding.profileId && <Button variant="outline"
+                    disabled={pending || !["ready", "failed", "queued"].includes(binding.status)}
+                    onClick={() => setEditingId(binding.id)}>Editar</Button>}
+                  {binding.status === "failed" && <Button variant="outline" disabled={pending}
+                    onClick={() => void send({ action: "retryClone", projectId: selected.id, id: binding.id })}>Tentar clonar</Button>}
+                  <DeleteClone name={binding.repository} pending={pending}
+                    disabled={binding.status === "deleting" || binding.status === "preparing"}
+                    remove={async () => {
+                      const removed = await send({ action: "deleteRepository", projectId: selected.id, id: binding.id });
+                      if (removed && editingId === binding.id) setEditingId(undefined);
+                      return removed;
+                    }} />
                 </div>
               </div>
             );
           })}
           {selected && (
             <>
+              {!editing && <PublicCloneForm key={"public-" + selected.id} projectId={selected.id} pending={pending} send={send} />}
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="font-medium">{editing ? "Editar repositório" : "Adicionar repositório"}</h3>
+                <h3 className="font-medium">{editing ? "Editar repositório" : "Vincular com perfil GitHub"}</h3>
                 {editing && <Button variant="ghost" onClick={() => setEditingId(undefined)}>Cancelar edição</Button>}
               </div>
               <BindingForm key={editing?.id ?? selected.id} project={selected} binding={editing}
@@ -200,6 +217,72 @@ export function GithubSettings({ initial, projectId }: { initial: Snapshot; proj
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+function PublicCloneForm({ projectId, pending, send }: {
+  projectId: string; pending: boolean; send: (action: Action) => Promise<boolean>;
+}) {
+  const fieldId = useId();
+  const [url, setUrl] = useState("");
+  const [folder, setFolder] = useState<string>();
+  const [branch, setBranch] = useState("");
+  const defaultFolder = slugify(url.trim().replace(/\/$/, "").replace(/\.git$/i, "").split("/").at(-1) ?? "").slice(0, 80);
+  const target = folder ?? defaultFolder;
+
+  async function clone(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (await send({ action: "clonePublic", projectId, url, folder: target, branch: branch.trim() })) {
+      setUrl("");
+      setFolder(undefined);
+      setBranch("");
+    }
+  }
+
+  return (
+    <form className="grid gap-3 border-y py-4" onSubmit={clone}>
+      <div className="grid gap-1.5">
+        <Label htmlFor={fieldId}>Link do repositório público</Label>
+        <Input id={fieldId} type="url" placeholder="https://github.com/autor/repositorio" value={url} required
+          maxLength={210} onChange={(event) => setUrl(event.target.value)} />
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-1.5">
+          <Label htmlFor={fieldId + "-folder"}>Pasta no projeto</Label>
+          <Input id={fieldId + "-folder"} value={target} required pattern={"[a-z0-9][a-z0-9._\\-]{0,79}"}
+            maxLength={80} onChange={(event) => setFolder(event.target.value)} />
+        </div>
+        <div className="grid gap-1.5">
+          <Label htmlFor={fieldId + "-branch"}>Branch</Label>
+          <Input id={fieldId + "-branch"} value={branch} placeholder="Branch padrão do GitHub"
+            maxLength={200} onChange={(event) => setBranch(event.target.value)} />
+        </div>
+      </div>
+      <Button type="submit" className="justify-self-start" disabled={pending || !url || !target}>Clonar na VPS</Button>
+    </form>
+  );
+}
+
+function DeleteClone({ name, pending, disabled, remove }: {
+  name: string; pending: boolean; disabled: boolean; remove: () => Promise<boolean>;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Dialog open={open} onOpenChange={(value) => { if (!pending) setOpen(value); }}>
+      <DialogTrigger render={<Button variant="outline" disabled={pending || disabled} />}>Apagar da VPS</DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Apagar o clone de {name} da VPS?</DialogTitle>
+          <DialogDescription>O clone e o vínculo com este projeto serão removidos. Os arquivos das tarefas ficam preservados.</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <DialogClose render={<Button variant="outline" disabled={pending} />}>Cancelar</DialogClose>
+          <Button variant="destructive" disabled={pending} onClick={async () => { if (await remove()) setOpen(false); }}>
+            Apagar clone
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

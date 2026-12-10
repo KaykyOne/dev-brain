@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, rename, rm, stat } from "node:fs/promises";
+import { mkdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { githubCachePath } from "./workspace.mjs";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -83,46 +83,76 @@ async function fetchAccount(env, expectedLogin) {
 }
 
 export async function prepareGithubCheckout(binding) {
-  const { id, profileId, repository, branch } = binding;
+  const { id, profileId, repository } = binding;
+  let { branch } = binding;
   if (!uuid.test(id) || !githubRepo.test(repository) || repository.endsWith("/.") || repository.endsWith("/..")
     || typeof branch !== "string" || branch.startsWith("-")) throw new Error("Repositório inválido.");
-  const env = await profileEnv(profileId);
+  const env = profileId ? await profileEnv(profileId) : {
+    PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
+  };
+  const url = "https://github.com/" + repository + ".git";
+  const publicGit = ["-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always"];
+  if (!branch && !profileId) {
+    const head = await command("git", [...publicGit, "ls-remote", "--symref", "--", url, "HEAD"], env);
+    branch = head.stdout.match(/^ref: refs\/heads\/([^\t\r\n]+)\tHEAD$/m)?.[1];
+    if (head.code !== 0 || !branch || branch.length > 200) throw new Error("Branch padrão indisponível.");
+  }
   const branchCheck = await command("git", ["check-ref-format", `refs/heads/${branch}`], env);
   if (branchCheck.code !== 0) throw new Error("Branch inválida.");
   const cache = binding.slug && binding.folder ? githubCachePath(binding) : join("checkouts", id);
   const path = join(githubStateRoot, cache);
   await mkdir(dirname(path), { recursive: true, mode: 0o755 });
   const exists = await stat(join(path, "HEAD")).then(() => true, () => false);
-  const url = `https://github.com/${repository}.git`;
   if (exists) {
     const ref = `refs/heads/${branch}`;
-    const result = await command("git", ["-C", path, "fetch", "--no-tags", "--depth=1", url, `+${ref}:${ref}`], env);
+    const result = await command("git", [...(profileId ? [] : publicGit), "-C", path, "fetch", "--no-tags", "--depth=1", url, `+${ref}:${ref}`], env);
     if (result.code !== 0) throw new Error("Não foi possível atualizar a branch.");
-    return;
+    return branch;
   }
 
   const temporary = `${path}.preparing`;
   await rm(temporary, { recursive: true, force: true });
   try {
-    const clone = await command("gh", ["repo", "clone", url, temporary, "--", "--bare", "--single-branch", "--depth", "1", "--branch", branch], env);
+    const flags = ["--bare", "--single-branch", "--depth", "1", "--branch", branch];
+    const clone = profileId
+      ? await command("gh", ["repo", "clone", url, temporary, "--", ...flags], env)
+      : await command("git", [...publicGit, "clone", ...flags, "--", url, temporary], env);
     if (clone.code !== 0) throw new Error("Não foi possível clonar o repositório.");
     await rename(temporary, path);
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
+  return branch;
+}
+
+async function deleteGithubCheckout(binding) {
+  const path = join(githubStateRoot, githubCachePath(binding));
+  const parent = dirname(path);
+  const resolved = await realpath(parent).catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!resolved) return;
+  if (resolved !== parent) throw new Error("Pasta inválida.");
+  await rm(path, { recursive: true, force: true });
+  await rm(path + ".preparing", { recursive: true, force: true });
 }
 
 export async function runGithubWork({ work, api, runner, status, isStopping }) {
   const { id, action } = work;
-  const auth = action !== "clone";
+  const deleting = action === "deleteRepository";
+  const auth = action !== "clone" && !deleting;
   const update = (payload) => api({ action: auth ? "githubProfile" : "githubRepository", runner, id, ...payload });
   const controller = new AbortController();
   let terminal = false;
   let output = "";
   const execute = async () => {
+    if (deleting) {
+      await deleteGithubCheckout(work);
+      return { result: "deleted" };
+    }
     if (!auth) {
-      await prepareGithubCheckout(work);
-      return { result: "ready" };
+      return { result: "ready", branch: await prepareGithubCheckout(work) };
     }
     const env = await profileEnv(id);
     if (action === "logout") {
@@ -142,7 +172,7 @@ export async function runGithubWork({ work, api, runner, status, isStopping }) {
     return { result: "connected", ...await fetchAccount(env, work.login) };
   };
 
-  const result = execute().catch(() => ({ result: "failed" })).finally(() => { terminal = true; });
+  const result = execute().catch(() => ({ result: deleting ? "deleteFailed" : "failed" })).finally(() => { terminal = true; });
   let lastHeartbeat = 0;
   let lastContact = Date.now();
   while (!terminal) {

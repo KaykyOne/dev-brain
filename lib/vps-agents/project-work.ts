@@ -12,24 +12,26 @@ import { githubProjectBindings, isReadyGithubProject } from "./github";
 import { publicationPrompt } from "./publication-draft";
 import { lockVpsTask, vpsFollowUp, vpsQueueIssue } from "./session-queue";
 import { parseQueuedDiff, taskDiffContext } from "./task-diff";
+import { parseTaskFilePath, taskFileContext } from "./task-files";
+import { failDownload } from "./download-relay";
 
 const readLifetime = 5 * 60_000;
 const claimLifetime = 10 * 60_000;
 
-export async function readProjectWork(ownerId: string, { bindingId, kind, path, taskId }: {
-  bindingId: string; kind: "tree" | "file" | "diff" | "patch"; path: string; taskId?: string;
+export async function readProjectWork(ownerId: string, { bindingId, kind, path, taskId, id }: {
+  bindingId: string; kind: Exclude<typeof jobs.$inferInsert.kind, "pr">; path: string; taskId?: string; id?: string;
 }) {
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${ownerId}), 19)`);
     const condition = and(eq(jobs.ownerId, ownerId), ne(jobs.kind, "pr"));
     await tx.delete(jobs).where(and(condition, lt(jobs.updatedAt, new Date(Date.now() - readLifetime))));
-    const [active] = await tx.select({ id: jobs.id }).from(jobs).where(and(condition, eq(jobs.bindingId, bindingId),
+    const [active] = id ? [] : await tx.select({ id: jobs.id }).from(jobs).where(and(condition, eq(jobs.bindingId, bindingId),
       eq(jobs.kind, kind), eq(jobs.path, path), taskId ? eq(jobs.taskId, taskId) : undefined,
-      inArray(jobs.status, taskId ? ["queued", "running", "done"] : ["queued", "running"]))).limit(1);
+      inArray(jobs.status, kind === "diff" || kind === "patch" ? ["queued", "running", "done"] : ["queued", "running"]))).limit(1);
     if (active) return active.id;
     const [count] = await tx.select({ count: sql<number>`count(*)::int` }).from(jobs).where(condition);
     if (count.count >= 120) return null;
-    const [job] = await tx.insert(jobs).values({ ownerId, bindingId, kind, path, taskId, status: "queued" }).returning({ id: jobs.id });
+    const [job] = await tx.insert(jobs).values({ id, ownerId, bindingId, kind, path, taskId, status: "queued" }).returning({ id: jobs.id });
     return job.id;
   });
 }
@@ -37,6 +39,10 @@ export async function readProjectWork(ownerId: string, { bindingId, kind, path, 
 export async function getProjectWork(ownerId: string, id: string) {
   const [job] = await db.select().from(jobs).where(and(eq(jobs.ownerId, ownerId), eq(jobs.id, id))).limit(1);
   return job;
+}
+
+export async function discardDownload(ownerId: string, id: string) {
+  await db.delete(jobs).where(and(eq(jobs.ownerId, ownerId), eq(jobs.id, id), inArray(jobs.kind, ["download", "taskDownload"])));
 }
 
 function previousBranchPublication(path: string) {
@@ -59,7 +65,7 @@ async function publicationContext(ownerId: string, taskId: string, bindingId: st
   const [task, bindings] = await Promise.all([getTask(ownerId, taskId, "vps", false), githubProjectBindings(ownerId)]);
   if (task?.status !== "done") return null;
   const binding = bindings.find(({ slug, id }) => slug === task.project && id === bindingId);
-  if (!binding || !isReadyGithubProject(binding)) return null;
+  if (!binding?.profileId || !isReadyGithubProject(binding)) return null;
   const changed = task.changedRepositories?.find(({ path, workspace, branch }) =>
     path === binding.folder && workspace?.bindingId === bindingId && branch === `devbrain/${taskId}`);
   if (!changed?.workspace) return null;
@@ -133,7 +139,7 @@ export async function confirmPublication(ownerId: string, id: string, sha: strin
   });
 }
 
-export async function claimProjectWork(ownerId: string, runner: string, readOnly: boolean, taskDiff = false, namedBranches = false) {
+export async function claimProjectWork(ownerId: string, runner: string, readOnly: boolean, taskDiff = false, namedBranches = false, repositoryFiles = false) {
   const job = await db.transaction(async (tx) => {
     const expired = new Date(Date.now() - claimLifetime);
     await tx.update(jobs).set({ status: "failed", runner: null, error: "A preparação expirou." })
@@ -143,6 +149,7 @@ export async function claimProjectWork(ownerId: string, runner: string, readOnly
         lt(jobs.updatedAt, expired)));
     const [row] = await tx.select().from(jobs).where(and(eq(jobs.ownerId, ownerId),
       taskDiff ? undefined : notInArray(jobs.kind, ["diff", "patch"]),
+      repositoryFiles ? undefined : notInArray(jobs.kind, ["size", "download", "taskTree", "taskDownload"]),
       namedBranches ? undefined : sql`(${jobs.kind} <> 'pr' or not exists (
         select 1 from ${agentTasks} where ${agentTasks.id} = ${jobs.taskId} and ${agentTasks.vpsBranchName} is not null
       ))`,
@@ -154,6 +161,14 @@ export async function claimProjectWork(ownerId: string, runner: string, readOnly
     return row;
   });
   if (!job) return null;
+  if (job.kind === "taskTree" || job.kind === "taskDownload") {
+    const request = parseTaskFilePath(job.path);
+    const context = request && job.taskId ? await taskFileContext(ownerId, job.taskId, request.folder) : null;
+    if (context && request) return { id: job.id, kind: job.kind, path: request.path, taskFiles: context };
+    await completeProjectWork(ownerId, { action: "projectWorkResult", id: job.id, runner,
+      outcome: { type: "error", error: "Os arquivos desta tarefa estão indisponíveis." } });
+    return null;
+  }
   if (job.kind === "diff" || job.kind === "patch") {
     const request = parseQueuedDiff(job.path);
     const context = request && job.taskId ? await taskDiffContext(ownerId, job.taskId, request.folder) : null;
@@ -169,7 +184,7 @@ export async function claimProjectWork(ownerId: string, runner: string, readOnly
   const binding = reading
     ? (await githubProjectBindings(ownerId, true)).find(({ id }) => id === job.bindingId)
     : context?.binding;
-  if (!binding || !isReadyGithubProject(binding)) {
+  if (!binding || !isReadyGithubProject(binding) || (!repositoryFiles && !binding.profileId)) {
     await completeProjectWork(ownerId, { action: "projectWorkResult", id: job.id, runner,
       outcome: { type: "error", error: "O vínculo ou o perfil do repositório está indisponível." } });
     return null;
@@ -197,7 +212,9 @@ export async function completeProjectWork(ownerId: string, input: z.infer<typeof
   const status = outcome.type === "error" ? (outcome.code === "branchTaken" && pushing ? "prepared" : pushing ? "pushFailed" : "failed") : outcome.type === "pr" ? "prepared" : "done";
   const publishedPath = outcome.type === "published" && job.result?.type === "pr"
     ? JSON.stringify({ branch: job.result.branch, sha: job.result.publishSha }) : undefined;
-  await db.update(jobs).set({ status, result, runner: null, updatedAt: new Date(), path: publishedPath,
+  const [updated] = await db.update(jobs).set({ status, result, runner: null, updatedAt: new Date(), path: publishedPath,
     error: outcome.type === "error" ? outcome.error : null })
-    .where(and(eq(jobs.ownerId, ownerId), eq(jobs.id, id), eq(jobs.runner, runner), eq(jobs.status, job.status)));
+    .where(and(eq(jobs.ownerId, ownerId), eq(jobs.id, id), eq(jobs.runner, runner), eq(jobs.status, job.status)))
+    .returning({ id: jobs.id });
+  if (updated && outcome.type === "error" && (job.kind === "download" || job.kind === "taskDownload")) failDownload(id, outcome.error);
 }

@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, count, desc, eq, getTableColumns, isNotNull, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, getTableColumns, isNotNull, or, sql } from "drizzle-orm";
 
 import { db } from "@/db";
 import { agentTaskMessages, agentTasks, vpsTaskRuns, vpsTaskSessions } from "@/db/schema";
@@ -41,7 +41,7 @@ const runColumns = {
   id: vpsTaskRuns.id, sessionId: vpsTaskRuns.sessionId, status: vpsTaskRuns.status,
   startedAt: vpsTaskRuns.startedAt, finishedAt: vpsTaskRuns.finishedAt, error: vpsTaskRuns.error,
   agent: vpsTaskSessions.agent, model: vpsTaskRuns.model, runner: vpsTaskRuns.runner, promptChars: vpsTaskRuns.promptChars,
-  usage: vpsTaskRuns.usage,
+  usage: vpsTaskRuns.usage, planningUsage: vpsTaskRuns.planningUsage,
 };
 
 export async function listVpsRuns(ownerId: string, taskId: string, page: number) {
@@ -66,12 +66,21 @@ export async function readVpsRunLog(ownerId: string, taskId: string, runId: stri
   return run ?? null;
 }
 
+export async function readVpsRunResources(ownerId: string, taskId: string, runId: string) {
+  const [run] = await db.select({
+    samples: vpsTaskRuns.resourceSamples, limits: vpsTaskRuns.resourceLimits,
+  }).from(vpsTaskRuns).innerJoin(agentTasks, eq(agentTasks.id, vpsTaskRuns.taskId))
+    .where(and(ownsTask(ownerId, taskId), eq(vpsTaskRuns.id, runId))).limit(1);
+  return run;
+}
+
 export function sumVpsUsage(ownerId: string, taskId: string) {
   const total = (key: "input" | "output" | "cacheWrite" | "cachedInput" | "reasoningOutput") =>
-    sql<string | null>`sum((${vpsTaskRuns.usage}->>${key})::bigint)`;
+    sql<string | null>`sum(case when ${vpsTaskRuns.usage}->>${key} is not null or ${vpsTaskRuns.planningUsage}->>${key} is not null
+      then coalesce((${vpsTaskRuns.usage}->>${key})::bigint, 0) + coalesce((${vpsTaskRuns.planningUsage}->>${key})::bigint, 0) end)`;
   return db.select({
     sessionId: vpsTaskRuns.sessionId, runs: count(), input: total("input"), output: total("output"),
     cachedInput: total("cachedInput"), cacheWrite: total("cacheWrite"), reasoningOutput: total("reasoningOutput"),
   }).from(vpsTaskRuns).innerJoin(agentTasks, eq(agentTasks.id, vpsTaskRuns.taskId))
-    .where(and(ownsTask(ownerId, taskId), isNotNull(vpsTaskRuns.usage))).groupBy(vpsTaskRuns.sessionId);
+    .where(and(ownsTask(ownerId, taskId), or(isNotNull(vpsTaskRuns.usage), isNotNull(vpsTaskRuns.planningUsage)))).groupBy(vpsTaskRuns.sessionId);
 }

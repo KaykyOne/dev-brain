@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 const links = [
   { href: "/agents", label: "Tarefas" },
   { href: "/agents/connections", label: "Conexões" },
+  { href: "/agents/vps", label: "VPS" },
 ];
 
 export function AgentsNavigation() {

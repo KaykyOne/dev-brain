@@ -1,12 +1,13 @@
 import "server-only";
 
-import { and, asc, desc, eq, gt, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, sql } from "drizzle-orm";
 
 import { db } from "@/db";
 import { agentTaskAttachments, agentTaskMessages, agentTasks, projects, vpsProjectWork, vpsTaskRuns, vpsTaskSessions, type AgentTask } from "@/db/schema";
 import { logActivity } from "@/lib/activity";
 import { fail, type ActionResult } from "@/lib/action-result";
 import { notify } from "@/lib/notifications";
+import type { VpsSettings } from "@/lib/validations/vps-execution";
 import type { ChangedRepository, CreateTaskValues, EditTaskValues, TaskCommand, TaskProgress, VpsWorkspace } from "@/lib/validations/task";
 
 /** Sem sinal de vida do executor por este tempo, a tarefa em execução é dada como falha. */
@@ -34,6 +35,7 @@ export type TaskView = {
   runner: string | null;
   resultBranch: string | null;
   vpsBranchName?: string | null;
+  vpsSettings?: VpsSettings | null;
   changedRepositories: ChangedRepository[] | null;
   pullRequests: AgentTask["pullRequests"];
   prRequest: AgentTask["prRequest"];
@@ -108,7 +110,7 @@ function toView(
     source: row.source,
     runner: row.runner,
     resultBranch: row.resultBranch,
-    ...(row.destination === "vps" ? { vpsBranchName: row.vpsBranchName } : {}),
+    ...(row.destination === "vps" ? { vpsBranchName: row.vpsBranchName, vpsSettings: row.vpsSettings } : {}),
     changedRepositories: row.changedRepositories,
     // A listagem não transporta descrições longas em cada polling; getTask entrega os textos completos.
     pullRequests: withLog ? row.pullRequests : row.pullRequests?.map(pr => ({ ...pr, body: "" })) ?? null,
@@ -263,12 +265,14 @@ export async function createTask({
   attachments,
   source,
   destination = "vscode",
+  vpsSettings,
 }: {
   ownerId: string;
   values: CreateTaskValues;
   attachments: NewAttachment[];
   source: string;
   destination?: TaskDestination;
+  vpsSettings?: VpsSettings;
 }): Promise<ActionResult<TaskView>> {
   const [project] = await db
     .select({ id: projects.id, slug: projects.slug, name: projects.name, active: projects.active })
@@ -295,6 +299,7 @@ export async function createTask({
         planModel: values.planModel || null,
         execModel: values.execModel || null,
         planFirst: values.planFirst,
+        vpsSettings,
         position: Date.now(),
         source,
       })
@@ -338,6 +343,7 @@ export async function claimNextTask(
   vpsFollowUps = false,
   nativeSessions = false,
   publicationDrafts = false,
+  executionV2 = false,
 ): Promise<TaskView | null> {
   await reapStaleTasks(ownerId, destination);
 
@@ -361,6 +367,7 @@ export async function claimNextTask(
           eq(agentTasks.status, "queued"),
           eq(agentTasks.destination, destination),
           agents ? inArray(agentTasks.agent, agents) : undefined,
+          destination === "vps" && !executionV2 ? isNull(agentTasks.vpsSettings) : undefined,
           destination === "vps" && !publicationDrafts ? sql`not exists (
             select 1 from vps_project_work job where job.task_id = ${agentTasks.id} and job.status = 'drafting'
           )` : undefined,
@@ -476,7 +483,7 @@ export async function reportProgress(
 
     // Conversa: o plano (uma vez) e a resposta do agente ao fim de cada execução.
     if (progress.plan && progress.plan !== before?.plan) {
-      await tx.insert(agentTaskMessages).values({ taskId: id, role: "plan", content: progress.plan, model: row.planModel, agent: row.agent, createdAt: now });
+      await tx.insert(agentTaskMessages).values({ taskId: id, role: "plan", vpsSessionId: native?.sessionId, content: progress.plan, model: row.planModel, agent: row.agent, createdAt: now });
     }
     if (final) {
       const content = status === "done" ? outcome.summary || "Concluído."

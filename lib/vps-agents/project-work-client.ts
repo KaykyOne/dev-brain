@@ -1,6 +1,10 @@
 import { apiUrl } from "@/lib/api-url";
 import type { ProjectWorkResult, ProjectWorkStatus } from "@/lib/validations/vps-project-work";
 
+export function projectDownloadUrl(input: { bindingId: string; path: string } | { taskId: string; folder: string; path: string }) {
+  return apiUrl("/api/agents/project-download?" + new URLSearchParams(input));
+}
+
 export async function projectWorkRequest<T>(input: Record<string, string> | string, signal?: AbortSignal): Promise<T> {
   const endpoint = apiUrl("/api/agents/project-work");
   const response = typeof input === "string"

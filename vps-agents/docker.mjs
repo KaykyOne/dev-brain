@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { streamCommand } from "./stream-command.mjs";
 
 const image = "devbrain-agents-cli:local";
 const network = "devbrain-agents-sandbox";
@@ -54,7 +55,7 @@ export function runDocker(args, { tty = false, input, onLine, onInput, onOutput,
 }
 
 export function runContainer(config, {
-  agent, name, volume, volumeReadOnly = false, source, contextMount, sessionStorage = false, githubMounts = [], offline = false, tty = false, command, input, onLine, onInput, onOutput, captureBytes,
+  agent, name, volume, volumeReadOnly = false, source, contextMount, sessionStorage = false, repositoryMount, githubMounts = [], offline = false, tty = false, command, input, onLine, onInput, onOutput, captureBytes, streamOutput = false,
 }) {
   const args = [
     "run", "--rm", "--init", "--read-only", "--cap-drop=ALL",
@@ -72,7 +73,13 @@ export function runContainer(config, {
   }
   if (name) args.push("--name", name, "--label", "devbrain.agents.job=true");
   if (agent) args.push("--mount", `type=volume,src=${agentHome(agent)},dst=/agent-home`);
-  if (volume) args.push("--mount", `type=volume,src=${volume},dst=/workspace${volumeReadOnly ? ",readonly" : ""}`);
+  if (repositoryMount) {
+    if (!volume || !offline || agent || contextMount || !/^(?:[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(repositoryMount)
+      || repositoryMount.split("/").some((part) => part === "." || part === "..")) throw new Error("Repositório inválido.");
+    args.push("--mount", `type=volume,src=${volume},dst=/workspace/project,volume-subpath=${repositoryMount}`,
+      "--tmpfs", "/workspace/project/.git:ro,nosuid,nodev,noexec", "--workdir", "/workspace/project");
+  }
+  if (volume && !repositoryMount) args.push("--mount", `type=volume,src=${volume},dst=/workspace${volumeReadOnly ? ",readonly" : ""}`);
   if (sessionStorage) {
     const target = agent === "codex" ? ".codex/sessions" : ".claude/projects";
     args.push("--mount", `type=volume,src=${volume},dst=/agent-home/${target},volume-subpath=${sessionSubpath(agent)}`);
@@ -91,5 +98,6 @@ export function runContainer(config, {
     args.push("sh", "-ec", 'mkdir -p "$1"; shift; exec "$@"', "agent-home", configDir);
   }
   args.push(...command);
+  if (streamOutput) return streamCommand("docker", args);
   return runDocker(args, { tty, input, onLine, onInput, onOutput, captureBytes });
 }

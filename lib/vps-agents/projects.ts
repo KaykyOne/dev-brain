@@ -8,7 +8,9 @@ import { workspaceProjectsWithFiles } from "./workspace-files";
 
 export function githubBindingIssue(binding: Awaited<ReturnType<typeof githubProjectBindings>>[number]) {
   if (isReadyGithubProject(binding)) return null;
-  if (!["connected", "refresh"].includes(binding.profileStatus)) return "Reconecte o perfil GitHub deste repositório.";
+  if (binding.status === "deleting") return "Aguardando exclusão na VPS.";
+  if (binding.status === "deleteFailed") return "Falha ao excluir o clone na VPS.";
+  if (binding.profileId && binding.profileStatus !== "connected" && binding.profileStatus !== "refresh") return "Reconecte o perfil GitHub deste repositório.";
   if (binding.status === "failed") return "Falha ao clonar. Confira o perfil e a branch em Vínculos GitHub.";
   return binding.status === "preparing" ? "Clonando na VPS…" : "Aguardando clonagem na VPS.";
 }
