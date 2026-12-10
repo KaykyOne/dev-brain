@@ -152,6 +152,9 @@ por branch e a troca de agente no meio da tarefa leva o contexto.
 <td valign="top">
 
 ### 🧩 Extensão do VS Code
+
+O código da extensão fica em [`integracoes/agent-tasks`](integracoes/agent-tasks/README.md), com dependências e testes próprios.
+
 A **Agent Tasks** pega a próxima tarefa da fila, executa numa branch isolada na sua máquina e reporta o resultado. A
 configuração vem do MCP que você já tem.
 

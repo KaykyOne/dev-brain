@@ -1,0 +1,434 @@
+{
+  "name": "agent-tasks",
+  "displayName": "Agent Tasks — fila de tarefas para Claude e Codex",
+  "description": "Fila de tarefas para Claude Code e Codex: cadastre no VS Code ou no DevBrain, com anexos, e o agente executa numa branch própria e avisa quando terminar.",
+  "version": "0.8.0",
+  "publisher": "kaykyzioti",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other",
+    "AI"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentTasks",
+          "title": "Agent Tasks",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentTasks": [
+        {
+          "type": "webview",
+          "id": "agentTasks.queue",
+          "name": "Fila de tarefas"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "agentTasks.newTask",
+        "title": "Nova tarefa",
+        "category": "Agent Tasks",
+        "icon": "$(add)"
+      },
+      {
+        "command": "agentTasks.pause",
+        "title": "Pausar fila",
+        "category": "Agent Tasks",
+        "icon": "$(debug-pause)"
+      },
+      {
+        "command": "agentTasks.resume",
+        "title": "Retomar fila",
+        "category": "Agent Tasks",
+        "icon": "$(play)"
+      },
+      {
+        "command": "agentTasks.clearFinished",
+        "title": "Limpar concluídas",
+        "category": "Agent Tasks",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "agentTasks.openLog",
+        "title": "Ver log",
+        "category": "Agent Tasks",
+        "icon": "$(output)"
+      },
+      {
+        "command": "agentTasks.showDiff",
+        "title": "Ver alterações",
+        "category": "Agent Tasks",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "agentTasks.openWorktree",
+        "title": "Abrir worktree em nova janela",
+        "category": "Agent Tasks",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "agentTasks.cancel",
+        "title": "Cancelar",
+        "category": "Agent Tasks",
+        "icon": "$(stop-circle)"
+      },
+      {
+        "command": "agentTasks.retry",
+        "title": "Rodar de novo",
+        "category": "Agent Tasks",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agentTasks.delete",
+        "title": "Excluir",
+        "category": "Agent Tasks",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "agentTasks.moveUp",
+        "title": "Subir na fila",
+        "category": "Agent Tasks",
+        "icon": "$(arrow-up)"
+      },
+      {
+        "command": "agentTasks.moveDown",
+        "title": "Descer na fila",
+        "category": "Agent Tasks",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "agentTasks.connect",
+        "title": "Conectar ao DevBrain",
+        "category": "Agent Tasks",
+        "icon": "$(cloud)"
+      },
+      {
+        "command": "agentTasks.disconnect",
+        "title": "Desconectar do DevBrain",
+        "category": "Agent Tasks"
+      },
+      {
+        "command": "agentTasks.linkProject",
+        "title": "Associar repositório a um projeto do DevBrain",
+        "category": "Agent Tasks",
+        "icon": "$(link)"
+      },
+      {
+        "command": "agentTasks.openInDevBrain",
+        "title": "Abrir no DevBrain",
+        "category": "Agent Tasks",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "agentTasks.refresh",
+        "title": "Sincronizar",
+        "category": "Agent Tasks",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agentTasks.openChat",
+        "title": "Abrir conversa",
+        "category": "Agent Tasks",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "agentTasks.editTask",
+        "title": "Editar tarefa",
+        "category": "Agent Tasks",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "agentTasks.bringLocal",
+        "title": "Trazer a branch para o meu checkout",
+        "category": "Agent Tasks",
+        "icon": "$(repo-pull)"
+      },
+      {
+        "command": "agentTasks.removeCopy",
+        "title": "Apagar a cópia da tarefa (manter a branch)",
+        "category": "Agent Tasks",
+        "icon": "$(trash)"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "agentTasks.openLog",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.showDiff",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.openWorktree",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.cancel",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.retry",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.delete",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.moveUp",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.moveDown",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.openInDevBrain",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.openChat",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.editTask",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.bringLocal",
+          "when": "false"
+        },
+        {
+          "command": "agentTasks.removeCopy",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "agentTasks.refresh",
+          "when": "view == agentTasks.queue",
+          "group": "navigation@1"
+        },
+        {
+          "command": "agentTasks.connect",
+          "when": "view == agentTasks.queue",
+          "group": "1_devbrain@1"
+        },
+        {
+          "command": "agentTasks.linkProject",
+          "when": "view == agentTasks.queue",
+          "group": "1_devbrain@2"
+        },
+        {
+          "command": "agentTasks.disconnect",
+          "when": "view == agentTasks.queue",
+          "group": "1_devbrain@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Agent Tasks",
+      "properties": {
+        "agentTasks.defaultAgent": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex"
+          ],
+          "default": "claude",
+          "description": "Agente selecionado por padrão ao criar uma tarefa."
+        },
+        "agentTasks.maxParallel": {
+          "type": "number",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Quantas tarefas podem rodar ao mesmo tempo (tarefas na mesma branch nunca rodam juntas)."
+        },
+        "agentTasks.useWorktree": {
+          "type": "boolean",
+          "default": true,
+          "description": "Rodar cada tarefa num git worktree separado, sem mexer no seu checkout atual."
+        },
+        "agentTasks.worktreeSetupCommand": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Comando executado num worktree recém-criado antes do agente começar (ex.: `npm ci`, `pnpm install`)."
+        },
+        "agentTasks.branchPrefix": {
+          "type": "string",
+          "default": "ai/",
+          "description": "Prefixo da branch que a extensão cria só como último recurso, quando a IA não criou nenhuma e houve alterações a preservar."
+        },
+        "agentTasks.autoCommit": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ao terminar, commitar as alterações deixadas pelo agente na branch da tarefa."
+        },
+        "agentTasks.promptPreamble": {
+          "type": "string",
+          "default": "",
+          "editPresentation": "multilineText",
+          "description": "Texto adicionado no início de todo prompt (regras do time, idioma, etc.)."
+        },
+        "agentTasks.systemNotification": {
+          "type": "boolean",
+          "default": true,
+          "description": "Além da notificação do VS Code, mostrar notificação do sistema operacional."
+        },
+        "agentTasks.claude.command": {
+          "type": "string",
+          "default": "claude",
+          "description": "Executável do Claude Code."
+        },
+        "agentTasks.claude.permissionMode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "acceptEdits",
+            "bypassPermissions",
+            "dontAsk",
+            "plan"
+          ],
+          "enumDescriptions": [
+            "O Claude decide sozinho, com checagens de segurança (recomendado).",
+            "Só aceita edições de arquivo; comandos no shell são negados.",
+            "Pula todas as permissões. Use só em ambiente isolado.",
+            "Nega tudo que precisaria de aprovação.",
+            "Só planeja, não altera nada."
+          ],
+          "default": "auto",
+          "description": "--permission-mode usado pelo Claude Code."
+        },
+        "agentTasks.claude.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Argumentos extras para o `claude` (ex.: `[\"--model\", \"opus\"]`)."
+        },
+        "agentTasks.codex.command": {
+          "type": "string",
+          "default": "codex",
+          "description": "Executável do Codex CLI."
+        },
+        "agentTasks.codex.sandbox": {
+          "type": "string",
+          "enum": [
+            "workspace-write",
+            "read-only",
+            "danger-full-access",
+            "bypass"
+          ],
+          "enumDescriptions": [
+            "Pode escrever no diretório da tarefa (recomendado).",
+            "Somente leitura.",
+            "Acesso total ao disco.",
+            "--dangerously-bypass-approvals-and-sandbox. Use só em ambiente isolado."
+          ],
+          "default": "workspace-write",
+          "description": "Sandbox usado pelo codex exec."
+        },
+        "agentTasks.codex.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Argumentos extras para o `codex exec` (ex.: `[\"-m\", \"gpt-5.5\"]`)."
+        },
+        "agentTasks.devbrain.url": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "URL do DevBrain (ex.: `https://seu-servidor/devbrain`). Com ela e a chave (comando **Conectar ao DevBrain**), as tarefas ficam no servidor e podem ser cadastradas pelo painel. Vazio: fila local."
+        },
+        "agentTasks.devbrain.pollSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 3,
+          "maximum": 120,
+          "description": "Intervalo (segundos) para buscar tarefas novas no DevBrain."
+        },
+        "agentTasks.runnerName": {
+          "type": "string",
+          "default": "",
+          "description": "Nome desta máquina no DevBrain (padrão: hostname)."
+        },
+        "agentTasks.planFirst": {
+          "type": "boolean",
+          "default": false,
+          "description": "Marcar \"Planejar antes de executar\" por padrão nas tarefas novas."
+        },
+        "agentTasks.claude.planModel": {
+          "type": "string",
+          "default": "opus",
+          "markdownDescription": "Modelo do Claude Code para planejar e para **Refinar com IA** (alias ou id, ex.: `opus`). Vazio: padrão da CLI."
+        },
+        "agentTasks.claude.execModel": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Modelo do Claude Code para executar (ex.: `sonnet`, `haiku`). Vazio: padrão da CLI."
+        },
+        "agentTasks.claude.models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Modelos extras do Claude Code para os seletores (ex.: um ID completo). A lista já traz os apelidos que a CLI aceita (`opus`, `sonnet`, `haiku`, `fable`...) e os IDs conhecidos."
+        },
+        "agentTasks.codex.planModel": {
+          "type": "string",
+          "default": "",
+          "description": "Modelo do Codex para planejar e refinar instruções. Vazio: padrão do ~/.codex/config.toml."
+        },
+        "agentTasks.codex.execModel": {
+          "type": "string",
+          "default": "",
+          "description": "Modelo do Codex para executar. Vazio: padrão do ~/.codex/config.toml."
+        },
+        "agentTasks.codex.models": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Modelos extras do Codex para os seletores. A lista já traz todos os modelos que o Codex oferece à sua conta (lidos do `~/.codex/models_cache.json`)."
+        },
+        "agentTasks.syncToLocal": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Ao fim de **cada rodada** da IA, trazer a branch da tarefa para o seu checkout (o do repositório original), para você testar sem passos manuais. Só age se o seu checkout estiver sem alterações; senão avisa e deixa a branch como está. As rodadas seguintes da conversa passam a rodar no seu checkout."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "rm -rf out && tsc -p .",
+    "watch": "tsc -watch -p .",
+    "vscode:prepublish": "npm run compile",
+    "package": "vsce package --no-dependencies --allow-missing-repository --no-rewrite-relative-links -o agent-tasks.vsix",
+    "test": "tsc -p . && node --test test/*.test.cjs"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "~1.90.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.6.0"
+  }
+}
