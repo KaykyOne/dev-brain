@@ -27,6 +27,7 @@ interface LocalMeta {
   exitCode?: number | null;
   attachmentPaths?: Record<string, string>;
   repoStates?: Task['repoStates'];
+  pullRequests?: Task['pullRequests'];
 }
 
 export const runnerName = () =>
@@ -182,6 +183,7 @@ export class RemoteTaskQueue implements TaskQueueApi {
       branch: task.branch,
       exitCode: task.exitCode,
       repoStates: task.repoStates,
+      pullRequests: task.pullRequests,
       ...extra,
     };
     void this.ctx.workspaceState.update(META_KEY, all);
@@ -218,6 +220,10 @@ export class RemoteTaskQueue implements TaskQueueApi {
       worktreePath: meta?.worktreePath,
       startCommit: meta?.startCommit,
       repoStates: meta?.repoStates,
+      changedRepositories: rt.changedRepositories,
+      pullRequests: rt.pullRequests ?? meta?.pullRequests,
+      prRequest: rt.prRequest,
+      activity: rt.activity,
       logPath: meta?.logPath ?? path.join(this.dirs.logDir, `${rt.id}.log`),
       summary: rt.summary ?? undefined,
       error: rt.error ?? undefined,
@@ -330,7 +336,7 @@ export class RemoteTaskQueue implements TaskQueueApi {
       );
     const exec = new Execution(task, readRunnerSettings(this.worktreeRoot), reserved, (patch) => {
       Object.assign(task, patch);
-      this.saveMeta(task);
+      if (Object.keys(patch).some(key => key !== 'activity')) this.saveMeta(task);
       this.changed.fire();
     });
     this.execs.set(task.id, exec);
@@ -340,8 +346,10 @@ export class RemoteTaskQueue implements TaskQueueApi {
         const { cancelRequested } = await this.client.progress(task.id, {
           runner: this.runner,
           status: 'running',
+          activity: task.activity ?? undefined,
           logTail: exec.logTail(),
           resultBranch: task.branch,
+          changedRepositories: task.repoStates?.filter((s) => s.touched).map((s) => ({ path: s.rel, branch: s.branch })),
           sessionId: task.sessionId,
           plan: task.plan?.slice(0, 50_000),
         });
@@ -381,6 +389,9 @@ export class RemoteTaskQueue implements TaskQueueApi {
       runner: this.runner,
       status: task.status as 'done' | 'failed' | 'cancelled',
       resultBranch: task.branch,
+      changedRepositories: task.repoStates?.filter((s) => s.touched).map((s) => ({ path: s.rel, branch: s.branch })),
+      pullRequests: task.pullRequests ?? undefined,
+      activity: task.activity ?? undefined,
       summary: task.summary?.slice(0, 20_000),
       error: task.error?.slice(0, 5_000),
       logTail,
@@ -451,7 +462,7 @@ export class RemoteTaskQueue implements TaskQueueApi {
     this.pump();
   }
 
-  updateLocalState(id: string, patch: Pick<Task, 'cwd' | 'worktreePath' | 'repoStates'>): void {
+  updateLocalState(id: string, patch: Pick<Task, 'cwd' | 'worktreePath' | 'repoStates' | 'pullRequests'>): void {
     const t = this.get(id);
     if (t) {
       Object.assign(t, patch);
@@ -462,13 +473,9 @@ export class RemoteTaskQueue implements TaskQueueApi {
 
   async loadDetail(id: string): Promise<Task | undefined> {
     const live = this.live.get(id);
+    if (live) return live;
     try {
       const detail = this.toTask(await this.client.get(id));
-      if (live) {
-        // Em execução aqui: o objeto local tem o estado mais novo; só traz a conversa.
-        live.messages = detail.messages;
-        return live;
-      }
       return detail;
     } catch {
       return live ?? this.get(id);

@@ -1,3 +1,4 @@
+import { TaskPullRequest, PullRequestJob, ExecutionActivity } from './types';
 import { TaskEdit } from './types';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -19,6 +20,10 @@ export interface RemoteTask {
   source: string;
   runner: string | null;
   resultBranch: string | null;
+  pullRequests?: TaskPullRequest[] | null;
+  prRequest?: PullRequestJob | null;
+  activity?: ExecutionActivity | null;
+  changedRepositories?: { path: string; branch?: string }[] | null;
   summary: string | null;
   error: string | null;
   committed: boolean;
@@ -64,6 +69,9 @@ export interface ProgressReport {
   committed?: boolean;
   sessionId?: string;
   plan?: string;
+  pullRequests?: TaskPullRequest[];
+  activity?: ExecutionActivity;
+  changedRepositories?: { path: string; branch?: string }[];
 }
 
 export class DevBrainError extends Error {
@@ -150,6 +158,16 @@ export class DevBrainClient {
       throw new DevBrainError(fieldMsg ? `${data.error}: ${fieldMsg}` : data?.error ?? `HTTP ${response.status}`, response.status);
     }
     return data as T;
+  }
+
+  async requestPullRequests(id: string, repository?: string): Promise<PullRequestJob> {
+    return (await this.request<{ job: PullRequestJob }>('POST', `/api/tasks/${id}/pull-requests`, repository ? { repository } : undefined)).job;
+  }
+  async cancelPullRequests(id: string): Promise<void> {
+    await this.request('DELETE', `/api/tasks/${id}/pull-requests`);
+  }
+  async updatePullRequests(id: string, input: { runner: string; workerId: string; requestId: string; action: 'claim' | 'heartbeat' | 'complete' | 'cancel'; pullRequests?: TaskPullRequest[]; error?: string }): Promise<void> {
+    await this.request('PATCH', `/api/tasks/${id}/pull-requests`, input);
   }
 
   async projects(): Promise<RemoteProject[]> {

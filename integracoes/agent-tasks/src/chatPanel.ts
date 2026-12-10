@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as vscode from 'vscode';
+import { canGeneratePullRequests } from './pullRequestDrafts';
 import { buildHandoffContext } from './handoff';
 import { isValidModelName, modelCatalog, modelConfig, usageService } from './executor';
 import { TaskQueueApi } from './queueApi';
@@ -50,6 +51,7 @@ export class ChatPanel {
   private readonly timer: NodeJS.Timeout;
   private pending?: NodeJS.Timeout;
   private last?: Task;
+  private loading = false;
   private readonly offModels: () => void;
 
   private constructor(
@@ -103,7 +105,10 @@ export class ChatPanel {
 
   private async push(): Promise<void> {
     const queue = this.getQueue();
-    const task = await queue.loadDetail(this.taskId);
+    if (this.loading) return;
+    this.loading = true;
+    let task: Task | undefined;
+    try { task = await queue.loadDetail(this.taskId); } finally { this.loading = false; }
     if (!task) {
       void this.panel.webview.postMessage({ type: 'gone' });
       return;
@@ -131,9 +136,14 @@ export class ChatPanel {
         remote: !!task.remote,
         error: task.error ?? '',
         summary: task.summary ?? '',
+        changedRepositories: task.repoStates?.filter(s => s.touched).map(s => ({ path: s.rel, branch: s.branch })) ?? task.changedRepositories,
         isFollowUp: !!(task.isFollowUp || task.followUp),
         attachments: task.attachments.map((a) => a.name),
         messages: task.messages ?? [],
+        canGeneratePR: canGeneratePullRequests(task),
+        activity: task.activity,
+        pullRequests: task.pullRequests ?? [],
+        prRequest: task.prRequest,
       },
       agentLabels: AGENT_LABEL,
       local,
@@ -168,10 +178,10 @@ export class ChatPanel {
     agent?: string;
     loadContext?: boolean;
     force?: boolean;
+    repository?: string;
   }): Promise<void> {
     if (m.type === 'ready') {
       await this.push();
-      void this.sendUsage(false);
     } else if (m.type === 'usage') {
       void this.sendUsage(!!m.force);
     } else if (m.type === 'loadContext') {
@@ -199,13 +209,24 @@ export class ChatPanel {
       } catch (e) {
         void this.panel.webview.postMessage({ type: 'error', message: (e as Error).message });
       }
-    } else if (m.type === 'cmd' && m.command && /^agentTasks\.(openLog|showDiff|openWorktree|openInDevBrain|cancel|retry|editTask|bringLocal|removeCopy)$/.test(m.command)) {
-      await vscode.commands.executeCommand(m.command, this.taskId);
+    } else if (m.type === 'cmd' && m.command && /^agentTasks\.(openLog|showDiff|openWorktree|openInDevBrain|cancel|retry|editTask|bringLocal|removeCopy|generatePullRequests|githubAccount)$/.test(m.command)) {
+      const repository = typeof m.repository === 'string' && m.repository.length <= 500 ? m.repository : undefined;
+      await vscode.commands.executeCommand(m.command, this.taskId, m.command === 'agentTasks.generatePullRequests' ? repository : undefined);
     }
   }
 }
 
 const CSS = /* css */ `
+  .progress-panel { max-width: 820px; margin: 0 auto; padding: 8px 24px 24px; font-size: 12px; }
+  .progress-title { display:flex; align-items:center; gap:8px; font-weight:600; margin-bottom:8px; }
+  .phase-list { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0; }
+  .phase-list span { padding:4px 8px; border:1px solid var(--border); border-radius:6px; font-variant-numeric:tabular-nums; }
+  .event-list { list-style:none; padding:0; margin:12px 0; display:grid; gap:8px; }
+  .event-list li { display:grid; grid-template-columns:55px 1fr; gap:8px; overflow-wrap:anywhere; }
+  .event-list time { color:var(--muted-foreground); font-variant-numeric:tabular-nums; }
+  .progress-panel details { margin:12px 0; }
+  .progress-panel pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:300px; overflow:auto; }
+  .pr-item { overflow-wrap:anywhere; border:1px solid var(--border); border-radius:8px; padding:10px; margin:8px 0; }
   body { display: flex; flex-direction: column; height: 100vh; }
   .head { padding: 16px 24px 12px; border-bottom: 1px solid var(--border); display: grid; gap: 8px; }
   .head-top { display: flex; align-items: flex-start; gap: 10px; }
@@ -296,7 +317,7 @@ const BODY = /* html */ `
   <div class="usage-pop" id="usagePop" role="dialog" aria-label="Limites de uso" hidden></div>
   <div class="meta" id="meta"></div>
 </header>
-<div class="scroll" id="scroll"><ol class="thread" id="thread" style="list-style:none"></ol></div>
+<div class="scroll" id="scroll"><ol class="thread" id="thread" style="list-style:none"></ol><section class="progress-panel" id="progress" aria-label="Atividade da tarefa"></section></div>
 <div class="composer-wrap">
   <div class="composer" id="composer" hidden>
     <div class="switch-note" id="switchNote" hidden></div>
@@ -360,6 +381,34 @@ const SCRIPT = /* js */ `
     return '<li class="msg ' + role + '"><span class="avatar">' + av + '</span><div class="body"><div class="who"><b>' + esc(who) + '</b><span>' + esc(meta || '') + '</span></div>' + html + extra + '</div></li>';
   }
 
+  let previousTranscript = '', cachedTranscript = '';
+  const PHASES = { waiting:'Esperando repositórios', preparing:'Preparação', setup:'Configuração', planning:'Planejamento', executing:'Execução do agente', finalizing:'Finalização', syncing:'Sincronização', finished:'Encerrado' };
+  const seconds = ms => Math.max(0, ms / 1000).toFixed(1) + 's';
+  function renderProgress() {
+    const t = state.task, a = t.activity, running = t.status === 'running';
+    const el = $('progress');
+    const rawOpen = el.querySelector && el.querySelector('#rawLog')?.open;
+    let html = '';
+    if (a) {
+      html += '<div class="progress-title">' + (running ? icon('loader', 'sm spin') : icon('done','sm')) + esc(PHASES[a.phase] || a.phase) + '</div>';
+      if (running) html += '<p>' + esc(a.detail) + '</p><p class="muted">Última atividade há ' + seconds(Date.now() - a.updatedAt) + '. O agente pode estar aguardando o modelo ou uma ferramenta.</p>';
+      html += '<div class="phase-list">' + a.phases.filter(p => p.phase !== 'finished').map(p => '<span>' + esc(PHASES[p.phase] || p.phase) + ' · ' + seconds(p.durationMs ?? (running ? Date.now() - p.startedAt : 0)) + '</span>').join('') + '</div>';
+      html += '<ol class="event-list">' + a.events.slice(-12).map(e => '<li><time>' + new Date(e.at).toLocaleTimeString('pt-BR', {hour12:false}) + '</time><span>' + (e.kind === 'tool' ? icon('terminal','xs') : '') + esc(e.text) + '</span></li>').join('') + '</ol>';
+    } else if (t.status === 'queued') html += '<p>' + (t.isFollowUp ? 'Na fila para continuar a conversa' : 'Aguardando um executor disponível') + '</p>';
+    else if (running) html += '<p>Executando. Aguardando informações de atividade do executor.</p>';
+    if (state.activity) html += '<details id="rawLog"' + (rawOpen ? ' open' : '') + '><summary>Ver log completo da atividade</summary><pre>' + esc(state.activity) + '</pre></details>';
+    if (t.pullRequests.length) {
+      html += '<h3>Pull requests</h3>';
+      if (t.canGeneratePR && state.local) html += '<button class="btn outline sm" data-cmd="agentTasks.generatePullRequests">' + icon('pullRequest','sm') + (t.prRequest?.status === 'failed' ? 'Tentar PRs novamente' : 'Gerar PRs') + '</button>';
+      if (t.prRequest) html += '<p>' + esc(({pending:'Aguardando a extensão da máquina original', processing:'Gerando PRs na extensão', done:'PRs gerados', failed:'Alguns PRs precisam de atenção', cancelled:'Pedido cancelado'})[t.prRequest.status] || '') + '</p>';
+      html += t.pullRequests.map(pr => '<div class="pr-item"><b>' + esc(pr.path) + '</b> · ' + esc(pr.branch) + (pr.base ? ' → ' + esc(pr.base) : ' → escolher destino') + '<details><summary>' + esc(pr.title) + '</summary><pre>' + esc(pr.body) + '</pre></details>' +
+        (pr.url && /^https:[/][/]/.test(pr.url) ? '<a href="' + esc(pr.url) + '">Abrir PR</a>' : '<span class="muted">Texto preparado</span>') +
+        (pr.error ? '<p class="err-line">' + esc(pr.error) + '</p>' : '') +
+        (t.canGeneratePR && state.local && (pr.error || !pr.url) ? '<button class="btn outline sm" data-cmd="agentTasks.generatePullRequests" data-repository="' + esc(pr.path) + '">' + (pr.error ? 'Escolher destino e tentar novamente' : 'Escolher destino e gerar PR') + '</button>' : '') + '</div>').join('');
+    }
+    el.innerHTML = html;
+  }
+
   function render() {
     if (!state) return;
     const t = state.task;
@@ -371,6 +420,8 @@ const SCRIPT = /* js */ `
       if (state.canBring) tools.push(tool('download', 'agentTasks.bringLocal', 'Trazer a branch para o meu checkout (testar)'));
       if (state.hasCopy) tools.push(tool('folderX', 'agentTasks.removeCopy', 'Apagar a cópia e manter só a branch (libera espaço)'));
     }
+    if (t.canGeneratePR) tools.push('<button class="btn outline sm" data-cmd="agentTasks.generatePullRequests" title="Preparar os textos e gerar os PRs da tarefa">' + icon('pullRequest', 'sm') + 'Gerar PRs</button>');
+    if (state.local) tools.push(tool('user', 'agentTasks.githubAccount', 'Conta GitHub do projeto'));
     if (t.remote) tools.push(tool('external', 'agentTasks.openInDevBrain', 'Abrir no DevBrain'));
     if (t.status === 'running' || t.status === 'queued') tools.push(tool('stop', 'agentTasks.cancel', 'Interromper'));
     else tools.push(tool('retry', 'agentTasks.retry', 'Rodar de novo (conversa nova)'));
@@ -381,6 +432,15 @@ const SCRIPT = /* js */ `
       '<span class="badge outline mono">' + icon('branch', 'xs') + '<span>' + esc(t.branch) + '</span></span>' +
       '<span>' + esc(st[2]) + (t.runner && !state.local ? ' em ' + esc(t.runner) : '') + '</span><span>·</span><span>' + esc(models) + '</span>';
 
+    const repoInfo = t.changedRepositories == null ? 'O executor ainda não informou os repositórios alterados.' :
+      t.changedRepositories.length ? t.changedRepositories.map(r => r.path + (r.branch ? ' (' + r.branch + ')' : '')).join(', ') : 'Nenhum até agora.';
+    let repoEl = $('changedRepos');
+    if (!repoEl) { repoEl = document.createElement('p'); repoEl.id = 'changedRepos'; repoEl.className = 'muted'; $('meta').after(repoEl); }
+    repoEl.textContent = 'Repositórios alterados pela IA: ' + repoInfo;
+
+    const transcriptKey = JSON.stringify([t.prompt, t.messages, t.summary, t.error, t.status, t.attachments]);
+    if (transcriptKey !== previousTranscript) {
+      previousTranscript = transcriptKey;
     const items = [];
     const chips = t.attachments.length ? '<div class="chips">' + t.attachments.map((a) => '<span class="badge outline">' + icon('paperclip', 'xs') + '<span>' + esc(a) + '</span></span>').join('') + '</div>' : '';
     items.push(msg('user', 'Você', fmt(t.createdAt), '<div class="bubble">' + md(t.prompt) + '</div>', chips));
@@ -402,14 +462,13 @@ const SCRIPT = /* js */ `
     if (!t.messages.length && (t.summary || (t.error && t.status !== 'done'))) {
       items.push(msg('agent', t.agentLabel, '', '<div class="bubble' + (t.status === 'failed' ? ' err' : '') + '">' + md(t.summary || t.error) + '</div>'));
     }
-    if (t.status === 'running' || t.status === 'queued') {
-      const text = t.status === 'running' ? 'Trabalhando…' : t.isFollowUp ? 'Na fila para continuar' + (t.runner && !state.local ? ' em ' + t.runner : '') + '…' : 'Na fila…';
-      items.push(msg('agent', t.agentLabel, '', '<div class="working">' + icon('loader', 'sm spin') + esc(text) + '</div>' +
-        (state.activity ? '<div class="activity" id="activity">' + esc(state.activity) + '</div>' : '')));
+    cachedTranscript = items.join('');
     }
     const scroller = $('scroll');
     const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
-    $('thread').innerHTML = items.join('');
+    const html = cachedTranscript;
+    if ($('thread').innerHTML !== html) $('thread').innerHTML = html;
+    renderProgress();
     const act = $('activity'); if (act) act.scrollTop = act.scrollHeight;
     if (atBottom || stick) { scroller.scrollTop = scroller.scrollHeight; stick = false; }
 
@@ -528,7 +587,7 @@ const SCRIPT = /* js */ `
     // Enter envia; Shift+Enter quebra linha; não envia no meio de uma composição (acentos/IME).
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   });
-  document.addEventListener('click', (e) => { const b = e.target.closest('[data-cmd]'); if (b) vscode.postMessage({ type: 'cmd', command: b.dataset.cmd }); });
+  document.addEventListener('click', (e) => { const b = e.target.closest('[data-cmd]'); if (b) vscode.postMessage({ type: 'cmd', command: b.dataset.cmd, repository: b.dataset.repository }); });
 
   window.addEventListener('message', ({ data }) => {
     if (data.type === 'state') { state = data; render(); }

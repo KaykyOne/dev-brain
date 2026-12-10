@@ -36,19 +36,24 @@ process.stdin.on('end', () => {
    console.log(JSON.stringify({type:'turn.failed',error:{message:'Token expirado'}})); process.exitCode = 1; return;
  }
 
- const plan = args[args.indexOf('--permission-mode') + 1] === 'plan' || args[args.indexOf('--sandbox') + 1] === 'read-only';
+ const preparingPR = prompt.includes('# Preparar textos dos PRs de uma tarefa já concluída');
+ const plan = !preparingPR && (args[args.indexOf('--permission-mode') + 1] === 'plan' || args[args.indexOf('--sandbox') + 1] === 'read-only');
  const refine = args.includes('json') || (!args.includes('--json') && !claude);
- const resume = args.includes('--resume') || args.includes('resume');
- const text = refine ? 'Instruções refinadas' : plan ? 'Plano completo para implementar' : resume ? 'Lembrei do contexto e continuei' : 'Primeira execução concluída';
+ const resume = (args.includes('--resume') || args.includes('resume')) && !args.includes('11111111-1111-1111-1111-111111111111');
+ let text = refine ? 'Instruções refinadas' : plan ? 'Plano completo para implementar' : resume ? 'Lembrei do contexto e continuei' : 'Primeira execução concluída';
  // Marcadores de teste no prompt: o agente falso cria branch como faria a skill do projeto.
  const mark = (re) => (re.exec(prompt) || []);
- if (!plan && !refine && !resume) {
+ if (!preparingPR && !plan && !refine && !resume) {
    const git = (cwd, ...a) => require('node:child_process').execFileSync('git', a, { cwd });
    const b = mark(/@@branch (\\S+)/); if (b[1]) git(process.cwd(), 'switch', '-c', b[1]);
    const i = mark(/@@in (\\S+) (\\S+)/); if (i[1]) { git(path.resolve(i[1]), 'switch', '-c', i[2]); fs.writeFileSync(path.join(i[1], 'touched.txt'), 'x'); }
  }
+ if (args.includes('--pr-drafts') && !plan && !refine) {
+   const roots = fs.existsSync('.git') ? ['.'] : fs.readdirSync('.').filter(name => fs.existsSync(path.join(name, '.git')));
+   text += '\\n<agent-tasks-prs>' + JSON.stringify(roots.map(rel => ({ path: rel, title: 'Ajusta ' + rel, body: 'Descrição específica de ' + rel }))) + '</agent-tasks-prs>';
+ }
  const inRepo = mark(/@@in (\\S+) /)[1];
- if (!plan && !refine && !inRepo && !/@@noop/.test(prompt)) fs.writeFileSync('result.txt', resume ? 'second' : 'first');
+ if (!preparingPR && !plan && !refine && !inRepo && !/@@noop/.test(prompt)) fs.writeFileSync('result.txt', resume ? 'second' : 'first');
  const session = plan ? '11111111-1111-1111-1111-111111111111' : '22222222-2222-2222-2222-222222222222';
  const out = args.indexOf('-o'); if (out >= 0) fs.writeFileSync(args[out + 1], text);
  if (claude && refine) { console.log(JSON.stringify({ result: text })); return; }
@@ -87,7 +92,9 @@ for (const agent of ['codex', 'claude']) {
   assert.equal(calls.length, 3);
   assert.ok(calls[0].args.includes('planner'));
   assert.ok(calls[1].args.includes('worker'));
-  assert.ok(calls[1].prompt.includes(first.plan));
+  assert.ok(calls[1].args.includes(agent === 'claude' ? '--resume' : 'resume'));
+  assert.ok(calls[1].args.includes('11111111-1111-1111-1111-111111111111'));
+  assert.ok(!calls[1].prompt.includes(first.plan));
   assert.ok(calls[2].args.includes('cheaper'));
   assert.ok(calls[2].args.includes(first.sessionId));
   assert.ok(calls[2].args.includes(agent === 'claude' ? '--resume' : 'resume'));
@@ -440,4 +447,263 @@ test('contexto: cabe no limite, mantém o pedido e descarta as mensagens mais an
  assert.equal(text.includes('mensagem 0 '), false); // as antigas saem
  assert.match(text, /mensagens mais antigas omitidas/);
  assert.equal(settledMessages([{ role: 'agent', content: 'a' }, { role: 'user', content: 'u1' }, { role: 'user', content: 'u2' }]).length, 1);
+});
+
+async function multiOneChanged(t, sync = false) {
+ const f = fixture(t), workspace = path.join(f.root, 'workspace'); fs.mkdirSync(workspace);
+ fs.renameSync(f.repo, path.join(workspace, 'one'));
+ execFileSync('git', ['clone', '-q', path.join(workspace, 'one'), path.join(workspace, 'two')]);
+ f.task.repoRoot = workspace; f.task.branchMode = 'new'; f.task.requestedBranch = undefined;
+ f.task.prompt = 'Altere só o one @@in one feat/multi'; f.settings.syncToLocal = sync;
+ const first = await f.run(); assert.equal(first.ok, true, first.error);
+ f.task.status = 'done';
+ return f;
+}
+
+for (const automatic of [false, true]) {
+ test(`continuação multi-repo após trazer ao local (${automatic ? 'automático' : 'manual'}) restaura também o repo descartado`, async t => {
+  const f = await multiOneChanged(t, automatic);
+  if (!automatic) Object.assign(f.task, (await bringLocal(f.task, f.settings.worktreeRoot)).patch);
+  const two = f.task.repoStates.find(s => s.rel === 'two');
+  assert.equal(two.dropped, true); assert.equal(two.worktree, false); assert.equal(two.dir, two.root);
+  // Simula estado persistido por uma versão antiga da extensão.
+  two.worktree = true; two.dir = path.join(f.settings.worktreeRoot, 'old', 'two');
+  f.task.followUp = { content: 'continue' };
+  const result = await f.run(); assert.equal(result.ok, true, result.error);
+  assert.equal(f.calls().at(-1).cwd, f.task.repoRoot);
+  assert.ok(f.task.repoStates.every(s => s.dir === s.root));
+ });
+}
+
+for (const dirty of [false, true]) {
+ test(`continuação com locais mistos ${dirty ? 'preserva checkout sujo' : 'reaproveita cópias sem mover os checkouts'}`, async t => {
+  const f = fixture(t), workspace = path.join(f.root, 'workspace'), taskDir = path.join(f.settings.worktreeRoot, 'mixed');
+  fs.mkdirSync(workspace); fs.renameSync(f.repo, path.join(workspace, 'one'));
+  execFileSync('git', ['clone', '-q', path.join(workspace, 'one'), path.join(workspace, 'two')]);
+  fs.mkdirSync(taskDir, { recursive: true });
+  f.task.repoRoot = workspace; f.task.cwd = taskDir; f.task.branch = 'feat/mixed';
+  f.task.sessionId = '22222222-2222-2222-2222-222222222222';
+  f.task.repoStates = ['one', 'two'].map(rel => {
+   const root = path.join(workspace, rel), dir = path.join(taskDir, rel);
+   execFileSync('git', ['worktree', 'add', '-q', '-b', 'feat/mixed', dir], { cwd: root });
+   return { rel, root, dir, worktree: true, created: false, branch: 'feat/mixed' };
+  });
+  const one = f.task.repoStates[0], two = f.task.repoStates[1];
+  execFileSync('git', ['worktree', 'remove', one.dir], { cwd: one.root });
+  execFileSync('git', ['checkout', f.task.branch], { cwd: one.root });
+  if (dirty) fs.writeFileSync(path.join(two.root, 'initial.txt'), 'edição do usuário');
+  f.task.followUp = { content: 'continue' };
+  const result = await f.run();
+  assert.equal(result.ok, true, result.error);
+  const cwd = f.calls().at(-1).cwd;
+  assert.equal(fs.realpathSync(path.join(cwd, 'one')), fs.realpathSync(one.root));
+  if (dirty) assert.equal(fs.readFileSync(path.join(two.root, 'initial.txt'), 'utf8'), 'edição do usuário');
+  assert.equal(fs.existsSync(path.join(one.root, 'initial.txt')), true);
+
+ });
+}
+
+test('repositório sujo antes da IA sem alterações novas não é marcado como alterado', async t => {
+ const f = fixture(t); f.task.useWorktree = false; f.task.branchMode = 'existing';
+ f.task.requestedBranch = f.git('branch', '--show-current');
+ f.task.planFirst = false; f.task.prompt = '@@noop';
+ fs.writeFileSync(path.join(f.repo, 'rascunho.txt'), 'do usuário');
+ const result = await f.run(); assert.equal(result.ok, true, result.error);
+ assert.equal(f.task.repoStates[0].touched, false);
+ assert.equal(fs.readFileSync(path.join(f.repo, 'rascunho.txt'), 'utf8'), 'do usuário');
+});
+
+async function existingMulti(t, count = 5) {
+ const f = fixture(t), workspace = path.join(f.root, 'workspace'); fs.mkdirSync(workspace);
+ fs.renameSync(f.repo, path.join(workspace, 'repo0'));
+ const roots = [path.join(workspace, 'repo0')];
+ for (let n = 1; n < count; n++) {
+  roots.push(path.join(workspace, 'repo' + n));
+  execFileSync('git', ['clone', '-q', roots[0], roots[n]]);
+ }
+ for (const root of roots) execFileSync('git', ['branch', 'feature/existing'], { cwd: root });
+ f.task.repoRoot = workspace; f.task.branchMode = 'existing'; f.task.requestedBranch = 'feature/existing';
+ f.task.planFirst = false; f.task.prompt = '@@noop';
+ return { ...f, roots, workspace };
+}
+
+test('falha no setup de branch existente libera as cinco cópias e mantém as branches para uma nova task', async t => {
+ const f = await existingMulti(t); f.settings.setupCommand = 'exit 1';
+ const failed = await f.run(); assert.equal(failed.ok, false); assert.match(failed.error, /Setup/);
+ for (const root of f.roots) {
+  assert.equal(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: root, encoding: 'utf8' }).split('worktree ').length - 1, 1);
+  execFileSync('git', ['show-ref', '--verify', '--quiet', 'refs/heads/feature/existing'], { cwd: root });
+ }
+ f.settings.setupCommand = ''; f.task.id = 'new-task';
+ const retry = await f.run(); assert.equal(retry.ok, true, retry.error);
+});
+
+test('cancelamento antes da CLI libera worktrees de branch existente e preserva todos os checkouts', async t => {
+ const f = await existingMulti(t); let run;
+ const cancelled = new Promise(resolve => {
+  run = new TaskRun(f.task, f.settings, text => {
+   if (text.includes('[agent-tasks] Diretório:')) run.cancel();
+  }, patch => Object.assign(f.task, patch));
+  resolve(run.run());
+ });
+ const result = await cancelled; assert.equal(result.cancelled, true);
+ for (const root of f.roots) {
+  const trees = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: root, encoding: 'utf8' });
+  assert.equal(trees.split('worktree ').length - 1, 1);
+ }
+ f.task.id = 'after-cancel'; assert.equal((await f.run()).ok, true);
+});
+
+test('uma task nova reaproveita worktrees antigos em três de cinco repos sem perder commits nem arquivos pendentes', async t => {
+ const f = await existingMulti(t), old = path.join(f.settings.worktreeRoot, 'old-task'); fs.mkdirSync(old, { recursive: true });
+ const copies = [];
+ for (const root of f.roots.slice(2)) {
+  const dir = path.join(old, path.basename(root)); copies.push(dir);
+  execFileSync('git', ['worktree', 'add', '-q', dir, 'feature/existing'], { cwd: root });
+ }
+ execFileSync('git', ['config', 'user.name', 'Test'], { cwd: f.roots[2] });
+ execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: f.roots[2] });
+ fs.writeFileSync(path.join(copies[0], 'preserved.txt'), 'commit anterior');
+ execFileSync('git', ['add', '.'], { cwd: copies[0] }); execFileSync('git', ['commit', '-qm', 'previous'], { cwd: copies[0] });
+ fs.writeFileSync(path.join(copies[1], 'dirty.txt'), 'não perder');
+ const result = await f.run(); assert.equal(result.ok, true, result.error);
+ assert.equal(fs.readFileSync(path.join(copies[1], 'dirty.txt'), 'utf8'), 'não perder');
+ assert.equal(execFileSync('git', ['show', 'feature/existing:preserved.txt'], { cwd: f.roots[2], encoding: 'utf8' }), 'commit anterior');
+ const call = f.calls().at(-1); assert.ok(call.args.includes('--add-dir'));
+ assert.ok(call.args.includes(copies[1]));
+});
+
+test('branch no checkout principal de só um repo auxiliar não bloqueia a task', async t => {
+ const f = await existingMulti(t);
+ execFileSync('git', ['checkout', 'feature/existing'], { cwd: f.roots[4] });
+ fs.writeFileSync(path.join(f.roots[4], 'dirty.txt'), 'do usuário');
+ const result = await f.run(); assert.equal(result.ok, true, result.error);
+ assert.equal(fs.realpathSync(path.join(f.task.cwd, 'repo4')), fs.realpathSync(f.roots[4]));
+ assert.equal(fs.readFileSync(path.join(f.roots[4], 'dirty.txt'), 'utf8'), 'do usuário');
+});
+
+test('conflito com worktree externo mostra o repo, caminho e comando de liberação sem apagar nada', async t => {
+ const f = await existingMulti(t), external = path.join(f.root, 'external-worktree');
+ execFileSync('git', ['worktree', 'add', '-q', external, 'feature/existing'], { cwd: f.roots[3] });
+ const result = await f.run(); assert.equal(result.ok, false);
+ assert.ok(result.error.includes(external)); assert.match(result.error, /git -C .* worktree remove/);
+ assert.ok(fs.existsSync(path.join(external, '.git')));
+});
+
+test('apagar a cópia de uma task antiga é bloqueado enquanto outra execução usa os repos', async t => {
+ const f = await finished(t);
+ const { acquireRepoLease } = require('../out/repoLease');
+ const release = await acquireRepoLease([f.repo], f.settings.worktreeRoot, 'new-task', () => false, () => {});
+ try {
+  await assert.rejects(removeCopies(f.task, f.settings.worktreeRoot), /outra tarefa usando/);
+  await assert.rejects(bringLocal(f.task, f.settings.worktreeRoot), /outra tarefa usando/);
+  assert.ok(fs.existsSync(f.dir));
+ } finally { release(); }
+});
+
+test('cancelamento durante a CLI preserva arquivos pendentes e libera o lease', async t => {
+ const f = fixture(t); f.task.planFirst = false;
+ fs.writeFileSync(f.settings.codex.command, `#!${process.execPath}
+const fs = require('node:fs');
+process.stdin.resume();
+process.stdin.on('end', () => {
+ fs.writeFileSync('pendente.txt', 'trabalho interrompido');
+ process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'test-session' }) + '\\n');
+ setInterval(() => {}, 1000);
+});
+`, { mode: 0o755 });
+ let run;
+ run = new TaskRun(f.task, f.settings, text => { if (text.includes('thread.started')) run.cancel(); }, patch => Object.assign(f.task, patch));
+ const result = await run.run(); assert.equal(result.cancelled, true);
+ assert.equal(fs.readFileSync(path.join(f.task.cwd, 'pendente.txt'), 'utf8'), 'trabalho interrompido');
+ assert.equal(f.task.repoStates[0].touched, true);
+ assert.equal(f.task.repoStates[0].dropped, undefined);
+ assert.deepEqual(fs.readdirSync(path.join(f.settings.worktreeRoot, '.locks')), []);
+});
+
+test('reaproveita a sessão de planejamento quando o modelo de execução é o mesmo', async (t) => {
+  const f = fixture(t);
+  f.task.execModel = f.task.planModel;
+  const result = await f.run();
+  assert.equal(result.ok, true);
+  const calls = f.calls();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].args.includes('resume'), true);
+  assert.ok(calls[1].args.includes('11111111-1111-1111-1111-111111111111'));
+  assert.match(calls[1].prompt, /Execute agora o plano/);
+  assert.match(calls[1].prompt, /agent-tasks-prs/);
+  assert.equal(f.task.activity.phase, 'finished');
+  assert.ok(f.task.activity.phases.some(p => p.phase === 'planning' && p.durationMs >= 0));
+});
+
+test('prepara PRs ligados às branches e SHAs reais de cada repositório alterado', async (t) => {
+  const f = fixture(t);
+  f.settings.codex.extraArgs = ['--pr-drafts'];
+  const result = await f.run();
+  assert.equal(result.ok, true);
+  assert.equal(result.summary.includes('<agent-tasks-prs>'), false);
+  assert.equal(f.task.pullRequests.length, 1);
+  assert.equal(f.task.pullRequests[0].branch, f.task.branch);
+  assert.equal(f.task.pullRequests[0].headSha, f.git('rev-parse', f.task.branch));
+  assert.equal(f.calls().length, 2); // Planejamento + execução; nenhuma sessão extra para preparar o PR.
+});
+
+test('continuação preserva sobras de um worktree removido e usa outro caminho', async t => {
+ const f = await finished(t);
+ f.git('worktree','remove',f.dir);
+ const leftover = path.join(f.dir,'temp','preservar.txt');
+ fs.mkdirSync(path.dirname(leftover),{recursive:true});fs.writeFileSync(leftover,'dados de outro processo');
+ f.task.followUp={content:'Continue sem remover os dados existentes'};
+ const result=await f.run();
+ assert.equal(result.ok,true,result.error);
+ assert.notEqual(f.task.cwd,f.dir);
+ assert.match(f.task.cwd,/-recovered-/);
+ assert.equal(fs.readFileSync(leftover,'utf8'),'dados de outro processo');
+ assert.equal(fs.readFileSync(path.join(f.task.cwd,'result.txt'),'utf8'),'second');
+});
+
+for (const agent of ['claude','codex']) test(agent + ': preparar PR não recria worktree nem troca checkout', async t => {
+ const f = await finished(t);
+ f.task.agent=agent;
+ f.task.sessionId='22222222-2222-2222-2222-222222222222';
+ f.settings[agent].extraArgs=['--pr-drafts'];
+ f.git('worktree','remove',f.dir);
+ const leftover=path.join(f.dir,'temp','preservar.txt');
+ fs.mkdirSync(path.dirname(leftover),{recursive:true});fs.writeFileSync(leftover,'dados do container');
+ fs.writeFileSync(path.join(f.repo,'do-usuario.txt'),'alteração pendente');
+ const before=f.git('status','--porcelain'), worktrees=f.git('worktree','list','--porcelain');
+ const states=JSON.stringify(f.task.repoStates), priorCalls=f.calls().length;
+ const { PR_PREPARATION_PROMPT }=require('../out/pullRequestDrafts');
+ f.task.followUp={content:PR_PREPARATION_PROMPT.trim()};
+ const result=await f.run();
+ assert.equal(result.ok,true,result.error);
+ assert.equal(f.calls().length,priorCalls+1);
+ const call=f.calls().at(-1);
+ assert.equal(call.cwd,f.repo);
+ assert.ok(call.args.includes(agent==='codex'?'read-only':'plan'));
+ assert.equal(call.args.includes('resume')||call.args.includes('--resume'),false);
+ assert.equal(f.git('status','--porcelain'),before);
+ assert.equal(f.git('worktree','list','--porcelain'),worktrees);
+ assert.equal(f.git('branch','--show-current'),f.base);
+ assert.equal(fs.readFileSync(leftover,'utf8'),'dados do container');
+ assert.equal(JSON.stringify(f.task.repoStates),states);
+ assert.equal(f.task.pullRequests[0].headSha,f.git('rev-parse',f.task.branch));
+ assert.equal(result.sessionId,f.task.sessionId);
+});
+
+test('continuação multi-repo com pasta temp remanescente cria uma vista sem sobrescrever a pasta', async t => {
+ const f=fixture(t), workspace=path.join(f.root,'workspace');fs.mkdirSync(workspace);
+ fs.renameSync(f.repo,path.join(workspace,'one'));
+ execFileSync('git',['clone','-q',path.join(workspace,'one'),path.join(workspace,'two')]);
+ f.task.repoRoot=workspace;f.task.branchMode='new';f.task.requestedBranch='';f.task.prompt='@@in one feat/pr-resume';
+ let result=await f.run();assert.equal(result.ok,true,result.error);
+ const state=f.task.repoStates.find(s=>s.rel==='one');
+ execFileSync('git',['worktree','remove',state.dir],{cwd:state.root});
+ const marker=path.join(state.dir,'temp','preservar.txt');fs.mkdirSync(path.dirname(marker),{recursive:true});fs.writeFileSync(marker,'dados');
+ f.task.followUp={content:'Continue a conversa'};
+ result=await f.run();assert.equal(result.ok,true,result.error);
+ assert.equal(fs.readFileSync(marker,'utf8'),'dados');
+ assert.notEqual(f.task.repoStates.find(s=>s.rel==='one').dir,state.dir);
+ assert.match(f.task.repoStates.find(s=>s.rel==='one').dir,/-recovered-/);
+ assert.equal(fs.realpathSync(path.join(f.task.cwd,'one')),fs.realpathSync(f.task.repoStates.find(s=>s.rel==='one').dir));
 });

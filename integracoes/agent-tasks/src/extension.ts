@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import { DevBrainClient, detectFromClaudeConfig, normalizeBaseUrl } from './devbrain';
 import { git, tryGit, worktrees } from './git';
 import { EditTaskPanel } from './editTaskPanel';
+import { PullRequests } from './pullRequests';
 import { ChatPanel } from './chatPanel';
 import { modelCatalog } from './executor';
 import { NewTaskPanel } from './newTaskPanel';
@@ -24,9 +25,8 @@ async function createQueue(ctx: vscode.ExtensionContext): Promise<TaskQueueApi> 
 }
 
 export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
-  // Modelos: lidos das CLIs. Os apelidos do Claude levam ~13 s, então são buscados em segundo plano e ficam em cache.
+  // O início da fila usa o cache local. Só consulta a CLI de modelos ao abrir um formulário.
   modelCatalog.useStore(ctx.globalState);
-  void modelCatalog.refresh();
   let queue = await createQueue(ctx);
   const view = new QueueViewProvider(ctx.extensionUri, queue);
   ctx.subscriptions.push(
@@ -48,7 +48,9 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     status.tooltip = queue.isPaused() ? 'Agent Tasks — fila pausada nesta máquina' : 'Agent Tasks';
     status.show();
   };
+  const pullRequests = new PullRequests(ctx, () => queue);
   const onQueueChange = () => {
+    pullRequests.sync();
     refreshStatus();
     ChatPanel.refreshAll();
   };
@@ -91,7 +93,10 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
       }),
     );
 
-  reg('agentTasks.newTask', () => NewTaskPanel.show(ctx, queue));
+  reg('agentTasks.generatePullRequests', async (a, repository?: string) => { const t = resolve(a); if (!t) return; const full = await queue.loadDetail(t.id); return full && pullRequests.create(full, repository); });
+  reg('agentTasks.githubAccount', (a) => pullRequests.configure(resolve(a)));
+
+  reg('agentTasks.newTask', () => { void modelCatalog.refresh(); return NewTaskPanel.show(ctx, queue); });
   reg('agentTasks.openChat', (a) => {
     const t = resolve(a);
     if (t) {
@@ -100,7 +105,7 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
   });
   reg('agentTasks.editTask', (a) => {
     const t = resolve(a);
-    if (t) return EditTaskPanel.show(ctx, () => queue, t.id);
+    if (t) { void modelCatalog.refresh(); return EditTaskPanel.show(ctx, () => queue, t.id); }
   });
   reg('agentTasks.pause', () => queue.setPaused(true));
   reg('agentTasks.resume', () => queue.setPaused(false));
@@ -162,22 +167,16 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
     if (!pick) {
       return;
     }
-    await queue.remove(t.id);
     if (pick === 'Excluir e remover worktree' && t.worktreePath) {
-      // Um worktree por repositório (pasta pai) ou um só (repositório único).
-      const trees = t.repoStates?.filter((s) => s.worktree && !s.dropped) ?? [];
-      const targets = trees.length ? trees.map((s) => ({ root: s.root, dir: s.dir })) : [{ root: t.repoRoot, dir: t.worktreePath }];
-      for (const { root, dir } of targets) {
-        try {
-          await git(root, ['worktree', 'remove', '--force', dir]);
-        } catch (e) {
-          void vscode.window.showErrorMessage(`Não consegui remover o worktree ${dir}: ${(e as Error).message}`);
-        }
-      }
-      if (trees.length) {
-        fs.rmSync(t.worktreePath, { recursive: true, force: true });
+      try {
+        // A cópia pode estar sendo reaproveitada por outra tarefa; respeita o lease e preserva arquivos pendentes.
+        await removeCopies(t, queue.worktreeRoot);
+      } catch (e) {
+        void vscode.window.showErrorMessage(`Não consegui remover a cópia: ${(e as Error).message}`);
+        return;
       }
     }
+    await queue.remove(t.id);
   });
 
   reg('agentTasks.openLog', async (a) => {

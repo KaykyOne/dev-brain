@@ -19,6 +19,9 @@ import { AGENT_LABEL, RepoState, RunnerSettings, Task } from './types';
 import { findRepos, repoLabel } from './workspace';
 import { buildHandoffContext } from './handoff';
 import { bringLocal, isInside } from './worktree';
+import { ActivityReporter } from './activity';
+import { PR_INSTRUCTIONS, extractPullRequestDrafts, matchDraft, isPullRequestPreparation } from './pullRequestDrafts';
+import { acquireRepoLease } from './repoLease';
 
 export interface RunResult {
   ok: boolean;
@@ -35,7 +38,7 @@ export interface RunResult {
 }
 
 interface AgentCall {
-  mode: 'plan' | 'exec';
+  mode: 'plan' | 'exec' | 'pr';
   model?: string;
   /** Retoma esta sessão (continuação da conversa). */
   resume?: string;
@@ -55,7 +58,7 @@ interface AgentOutcome {
 export type TaskPatch = Partial<
   Pick<
     Task,
-    'branch' | 'createBranch' | 'baseRef' | 'cwd' | 'worktreePath' | 'startCommit' | 'repoStates' | 'plan' | 'sessionId'
+    'branch' | 'createBranch' | 'baseRef' | 'cwd' | 'worktreePath' | 'startCommit' | 'repoStates' | 'plan' | 'sessionId' | 'pullRequests' | 'activity'
   >
 >;
 
@@ -118,7 +121,10 @@ interface Unit extends RepoState {
 
 const MAX_COPY_BYTES = 2 * 1024 * 1024;
 
+const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
+
 export class TaskRun {
+  private readonly activity: ActivityReporter;
   private child?: ChildProcess;
   private cancelled = false;
   private killTimer?: NodeJS.Timeout;
@@ -127,6 +133,7 @@ export class TaskRun {
   private aiBranch = false;
   /** Branches que já existiam em cada repositório antes da rodada (para saber quais a IA criou). */
   private readonly preBranches = new Map<Unit, Set<string>>();
+  private readonly managedCopies = new Set<Unit>();
 
   constructor(
     private readonly task: Task,
@@ -135,7 +142,7 @@ export class TaskRun {
     private readonly patch: (p: TaskPatch) => void,
     /** Branches já usadas por outras tarefas ativas do mesmo workspace (para nomes automáticos únicos). */
     private readonly reserved: () => Set<string> = () => new Set(),
-  ) {}
+  ) { this.activity = new ActivityReporter(patch); }
 
   cancel(): void {
     this.cancelled = true;
@@ -176,13 +183,36 @@ export class TaskRun {
     this.patch({ repoStates: this.units.map(({ hasBranch: _h, ...state }) => ({ ...state })), ...extra });
   }
 
+  /** Inclui conteúdo de arquivos não rastreados para não atribuir à IA alterações que já eram do usuário. */
+  private async pendingFingerprint(dir: string): Promise<string> {
+    const hash = crypto.createHash('sha256');
+    hash.update(await git(dir, ['diff', '--no-ext-diff', '--binary', 'HEAD', '--']));
+    const untracked = await git(dir, ['ls-files', '--others', '--exclude-standard', '-z']);
+    for (const file of untracked.split('\0').filter(Boolean).sort()) {
+      hash.update(file + '\0');
+      const full = path.join(dir, file);
+      hash.update(fs.lstatSync(full).isSymbolicLink() ? fs.readlinkSync(full) : fs.readFileSync(full));
+    }
+    return hash.digest('hex');
+  }
+
   async run(): Promise<RunResult> {
     const t = this.task;
+    let release: (() => void) | undefined;
     try {
+      this.activity.phase('preparing', 'Localizando repositórios e preparando a execução');
+      const rels = await findRepos(t.repoRoot);
+      if (!rels.length) throw new Error(`Nenhum repositório git encontrado em ${t.repoRoot}.`);
+      release = await acquireRepoLease(rels.map(rel => path.resolve(t.repoRoot, rel)), this.settings.worktreeRoot,
+        t.id, () => this.cancelled, () => { this.activity.phase('waiting', 'Aguardando outra tarefa liberar os repositórios'); this.log('[agent-tasks] Aguardando outra tarefa liberar os repositórios deste workspace.\n'); });
+      if (!release) return { ok: false, cancelled: true, committed: false };
       this.log(
         `[agent-tasks] ${new Date().toLocaleString()} — ${AGENT_LABEL[t.agent]}\n` +
           `[agent-tasks] Tarefa: ${t.title}\n`,
       );
+      this.activity.phase('preparing', 'Preparando branch e diretório de trabalho');
+      if (isPullRequestPreparation(t.followUp?.content)) return await this.preparePullRequestTexts();
+
       // Continuação: volta ao mesmo workspace. Com sessão, retoma a conversa; sem (troca de executor), abre uma nova.
       const continuing = !!t.followUp;
       let cwd: string;
@@ -196,10 +226,6 @@ export class TaskRun {
             : `[agent-tasks] Nova sessão com ${AGENT_LABEL[t.agent]} no mesmo workspace${t.followUp?.loadContext ? ' (com o contexto da tarefa carregado)' : ''}.\n`,
         );
       } else {
-        const rels = await findRepos(t.repoRoot);
-        if (!rels.length) {
-          throw new Error(`Nenhum repositório git encontrado em ${t.repoRoot}.`);
-        }
         this.units = rels.map((rel) => ({
           rel,
           root: path.resolve(t.repoRoot, rel),
@@ -222,13 +248,18 @@ export class TaskRun {
       }
       // Início deste turno (o startCommit guardado é o do começo da tarefa, para o diff acumulado).
       const turnStart = new Map<Unit, string | undefined>();
-      for (const u of this.units) {
-        turnStart.set(u, await headCommit(u.dir));
-        u.wasClean = await isClean(u.dir);
-      }
+      const pendingBefore = new Map<Unit, string>();
+      await Promise.all(this.units.map(async (u) => {
+        await this.trackManagedCopy(u);
+        const [head, clean] = await Promise.all([continuing ? headCommit(u.dir) : Promise.resolve(u.startCommit), isClean(u.dir)]);
+        turnStart.set(u, head);
+        u.wasClean = clean;
+        if (!u.wasClean) pendingBefore.set(u, await this.pendingFingerprint(u.dir));
+      }));
       this.log(`[agent-tasks] Diretório: ${cwd}\n[agent-tasks] Branch: ${t.branch ?? '(a IA vai criar)'}\n`);
 
       if (this.settings.setupCommand.trim()) {
+        this.activity.phase('setup', 'Executando configuração do worktree');
         for (const u of this.units.filter((u) => u.fresh)) {
           await this.runSetup(u.dir);
         }
@@ -240,8 +271,10 @@ export class TaskRun {
       // Fase de planejamento: o modelo de planejamento lê o código e escreve o plano, sem alterar nada.
       let plan = t.plan;
       let newPlan: string | undefined;
+      let planningSession: string | undefined;
       if (!continuing && t.planFirst && !plan) {
         this.log(`\n[agent-tasks] ===== Planejamento${t.planModel ? ` (${t.planModel})` : ''} =====\n`);
+        this.activity.phase('planning', 'Planejando a tarefa');
         const planned = await this.runAgent(cwd, this.buildPlanPrompt(cwd), { mode: 'plan', model: t.planModel });
         if (!planned.ok || this.cancelled) {
           return { ok: false, cancelled: this.cancelled, error: `Planejamento falhou: ${planned.error ?? 'sem resposta'}`, committed: false };
@@ -250,27 +283,35 @@ export class TaskRun {
         if (!plan) {
           return { ok: false, cancelled: false, error: 'O planejamento não produziu um plano.', committed: false };
         }
+        // Ambas as CLIs aceitam retomar a sessão trocando --model. Preserva as leituras do planejamento.
+        planningSession = planned.sessionId;
         newPlan = plan;
         this.patch({ plan });
         this.log(`\n[agent-tasks] ===== Execução${t.execModel ? ` (${t.execModel})` : ''} =====\n`);
       }
 
       const handoff = continuing && !t.sessionId && t.followUp?.loadContext ? await buildHandoffContext(t) : undefined;
-      const prompt = continuing ? this.buildFollowUpPrompt(cwd, handoff) : this.buildPrompt(cwd, plan);
+      this.activity.phase('executing', 'Agente iniciado; aguardando atividade');
+      const prompt = (continuing ? this.buildFollowUpPrompt(cwd, handoff) : this.buildPrompt(cwd, planningSession ? undefined : plan)) + (planningSession ? '\nExecute agora o plano que acabou de produzir nesta sessão. O planejamento já foi concluído.\n' : '') + PR_INSTRUCTIONS;
       const outcome = await this.runAgent(cwd, prompt, {
         mode: 'exec',
         model: continuing ? t.followUp!.model || t.execModel : t.execModel,
-        resume: continuing ? t.sessionId : undefined,
+        resume: continuing ? t.sessionId : planningSession,
       });
       const sessionId = outcome.sessionId ?? t.sessionId;
       if (outcome.sessionId && outcome.sessionId !== t.sessionId) {
         this.patch({ sessionId: outcome.sessionId });
       }
-      const agentResult = { ok: outcome.ok, exitCode: outcome.exitCode, summary: outcome.summary, error: outcome.error };
+      const extracted = extractPullRequestDrafts(outcome.summary);
+      this.activity.phase('finalizing', 'Conferindo alterações e preparando os PRs');
+      const agentResult = { ok: outcome.ok, exitCode: outcome.exitCode, summary: extracted.summary, error: outcome.error };
 
       // Com nome definido: a IA pode ter trocado de branch por conta própria (em todos os repositórios).
       if (!this.aiBranch) {
-        const now = new Set((await Promise.all(this.units.map((u) => currentBranch(u.dir)))).filter(Boolean));
+        for (const u of this.units) {
+          u.branch = (await currentBranch(u.dir)) ?? u.branch;
+        }
+        const now = new Set(this.units.map(u => u.branch).filter(Boolean));
         if (now.size === 1 && !now.has(t.branch!)) {
           const renamed = [...now][0]!;
           this.log(`[agent-tasks] Branch alterada pela IA: ${t.branch} → ${renamed}\n`);
@@ -284,7 +325,8 @@ export class TaskRun {
       let committed = false;
       const changedThisRound = new Set<Unit>();
       for (const u of this.units) {
-        if (!this.cancelled && this.settings.autoCommit && u.wasClean && !(await isClean(u.dir))) {
+        let cleanAfter: boolean | undefined;
+        if (!this.cancelled && this.settings.autoCommit && u.wasClean && !(cleanAfter = await isClean(u.dir))) {
           try {
             await git(u.dir, ['add', '-A']);
             const subject = continuing ? `${t.title} (continuação)` : t.title;
@@ -292,8 +334,10 @@ export class TaskRun {
               ? `Pedido: ${t.followUp!.content.slice(0, 500)}\n\nTarefa executada por ${AGENT_LABEL[t.agent]} via Agent Tasks.`
               : `Tarefa executada por ${AGENT_LABEL[t.agent]} via Agent Tasks.`;
             await git(u.dir, ['commit', '-m', subject, '-m', body]);
+            cleanAfter = true;
             this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': a' : 'A'}lterações commitadas automaticamente.\n`);
           } catch (e) {
+            cleanAfter = undefined;
             this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': n' : 'N'}ão foi possível commitar: ${(e as Error).message}\n`);
           }
         } else if (!u.wasClean && this.settings.autoCommit) {
@@ -301,7 +345,9 @@ export class TaskRun {
         }
         const end = await headCommit(u.dir);
         const start = turnStart.get(u);
-        const changedNow = (!!start && !!end && end !== start) || !(await isClean(u.dir));
+        const changedNow = (!!start && !!end && end !== start) || (u.wasClean
+          ? !(cleanAfter ?? await isClean(u.dir))
+          : (await this.pendingFingerprint(u.dir)) !== pendingBefore.get(u));
         u.touched = !!u.touched || changedNow;
         if (changedNow) {
           changedThisRound.add(u);
@@ -317,11 +363,25 @@ export class TaskRun {
         const touched = this.units.filter((u) => u.touched).map((u) => this.label(u));
         this.log(`[agent-tasks] Repositórios alterados: ${touched.length ? touched.join(', ') : 'nenhum'}\n`);
       }
-      this.publishUnits();
+      const pullRequests: NonNullable<Task['pullRequests']> = [];
+      for (const u of this.units.filter(u => u.touched && !u.dropped && u.branch)) {
+        const draft = matchDraft(u, extracted.drafts);
+        const headSha = (await tryGit(u.dir, ['rev-parse', `refs/heads/${u.branch}`]))?.trim();
+        if (!draft?.title || !draft.body || !headSha) continue;
+        const base = draft.base && await isValidBranchName(u.dir, draft.base) ? draft.base : undefined;
+        const previous = t.pullRequests?.find(pr => pr.path === u.rel && pr.branch === u.branch);
+        pullRequests.push({ path: u.rel, branch: u.branch!, headSha, title: draft.title, body: draft.body, base,
+          ...(previous?.url ? { url: previous.url, account: previous.account, publishedHeadSha: previous.title === draft.title && previous.body === draft.body ? previous.publishedHeadSha : undefined } : {}), });
+      }
+      this.publishUnits({ pullRequests });
+      if (agentResult.ok && this.units.some(u => u.touched) && !pullRequests.length) {
+        this.log('[agent-tasks] O agente não forneceu textos válidos de PR. Peça os textos na continuação antes de gerar PRs.\n');
+      }
 
       // Sincronização: ao fim de cada rodada, traz a branch para o checkout original (se estiver limpo).
       let syncNote: string | undefined;
       if (this.settings.syncToLocal && agentResult.ok && !this.cancelled && [...changedThisRound].some((u) => !u.dropped)) {
+        this.activity.phase('syncing', 'Sincronizando a branch com seu checkout');
         syncNote = await this.syncToLocal();
       }
 
@@ -334,8 +394,74 @@ export class TaskRun {
       }
       return { ok: false, cancelled: this.cancelled, error: msg, committed: false, sessionId: t.sessionId, plan: t.plan };
     } finally {
-      if (this.killTimer) {
-        clearTimeout(this.killTimer);
+      try {
+        await this.releaseUntouchedCopies();
+        if (this.units.length) this.publishUnits();
+      } finally {
+        this.activity.phase('finished', this.cancelled ? 'Execução cancelada' : 'Execução encerrada');
+        if (this.killTimer) clearTimeout(this.killTimer);
+        release?.();
+      }
+    }
+  }
+
+  /** Preparar texto não restaura cópias, não altera checkouts, não commita e não sincroniza arquivos. */
+  private async preparePullRequestTexts(): Promise<RunResult> {
+    const t = this.task;
+    const repos = t.repoStates?.filter(s => s.touched && s.branch) ?? [];
+    if (!repos.length) throw new Error('A tarefa não informou os repositórios alterados e suas branches.');
+    const heads = new Map<string, string>();
+    for (const repo of repos) {
+      if (!(await branchExists(repo.root, repo.branch!))) throw new Error(`A branch ${repo.branch} não existe mais em ${repo.rel}.`);
+      heads.set(repo.rel, (await git(repo.root, ['rev-parse', `refs/heads/${repo.branch}`])).trim());
+    }
+    this.activity.phase('executing', 'Preparando títulos e descrições dos PRs, somente leitura');
+    const prompt = [
+      this.settings.promptPreamble.trim(),
+      '# Preparar textos dos PRs de uma tarefa já concluída',
+      `Tarefa: ${t.title}`, t.prompt,
+      'Repositórios e branches que contêm o trabalho a revisar:',
+      ...repos.map(repo => JSON.stringify({ path: repo.rel, root: repo.root, branch: repo.branch, headSha: heads.get(repo.rel), startCommit: repo.startCommit })),
+      'Os checkouts podem estar em OUTRAS branches. Leia os commits e arquivos da branch indicada usando git show, git log e git diff com referências explícitas.',
+      'Não faça checkout, não crie worktrees, não altere arquivos, não faça commits, não rode testes, não faça push e não abra PR.',
+      'Siga as skills e templates do projeto. Não invente validações; considere apenas as registradas no histórico abaixo.',
+      ...((t.messages ?? []).filter(m => m.role !== 'user' || !isPullRequestPreparation(m.content)).slice(-10).map(m => `${m.role}: ${m.content}`)),
+      PR_INSTRUCTIONS,
+    ].join('\n');
+    // Sessão própria e modo somente leitura: não muda o contexto da sessão de implementação.
+    const outcome = await this.runAgent(t.repoRoot, prompt, { mode: 'pr', model: t.followUp?.model || t.execModel });
+    if (!outcome.ok || this.cancelled) return { ok: false, cancelled: this.cancelled, committed: false, error: outcome.error, sessionId: t.sessionId };
+    const extracted = extractPullRequestDrafts(outcome.summary);
+    const drafts: NonNullable<Task['pullRequests']> = [];
+    for (const repo of repos) {
+      const draft = matchDraft(repo, extracted.drafts);
+      if (!draft?.title || !draft.body) throw new Error(`O agente não forneceu o título e a descrição do PR para ${repo.rel}.`);
+      const sha = (await git(repo.root, ['rev-parse', `refs/heads/${repo.branch}`])).trim();
+      if (sha !== heads.get(repo.rel)) throw new Error(`A branch ${repo.branch} mudou durante a preparação. Tente novamente.`);
+      const previous = t.pullRequests?.find(pr => pr.path === repo.rel && pr.branch === repo.branch);
+      const base = draft.base && await isValidBranchName(repo.root, draft.base) ? draft.base : undefined;
+      drafts.push({ path: repo.rel, branch: repo.branch!, headSha: sha, title: draft.title, body: draft.body, base,
+        ...(previous?.url ? { url: previous.url, account: previous.account, publishedHeadSha: previous.title === draft.title && previous.body === draft.body ? previous.publishedHeadSha : undefined } : {}), });
+    }
+    this.patch({ pullRequests: drafts });
+    return { ok: true, cancelled: false, committed: !!t.committed || repos.some(repo => !!repo.startCommit && heads.get(repo.rel) !== repo.startCommit), sessionId: t.sessionId,
+      summary: extracted.summary || 'Textos dos PRs preparados. Clique em Gerar PRs para revisar a publicação.' };
+  }
+
+  /** Sem --force: arquivos pendentes e commits feitos na execução preservam a cópia, inclusive após falha/cancelamento. */
+  private async releaseUntouchedCopies(): Promise<void> {
+    for (const u of this.managedCopies) {
+      if (u.touched || u.dropped || !fs.existsSync(u.dir)) continue;
+      try {
+        if (!u.startCommit || (await headCommit(u.dir)) !== u.startCommit || !(await isClean(u.dir))) continue;
+        const branch = await currentBranch(u.dir);
+        await git(u.root, ['worktree', 'remove', u.dir]);
+        u.dropped = true;
+        // Uma branch que já existia pertence ao usuário e continua disponível para retry.
+        if (u.created && branch === u.branch && branch) await git(u.root, ['branch', '-D', branch]);
+        this.log(`[agent-tasks] ${this.label(u)}: cópia sem alterações liberada (${u.dir}).\n`);
+      } catch (e) {
+        this.log(`[agent-tasks] ${this.label(u)}: cópia preservada: ${(e as Error).message}\n`);
       }
     }
   }
@@ -356,10 +482,17 @@ export class TaskRun {
 
     // A IA não criou branch (nada foi alterado): só dá para continuar se a cópia ainda existe.
     if (!branch && !states.some((s) => s.branch)) {
-      const live = states.filter((s) => !s.dropped);
+      for (const u of this.units) {
+        if (u.dropped && u.worktree && !fs.existsSync(u.dir)) {
+          await this.addDetachedWorktree(u, u.dir);
+          u.dropped = false;
+        }
+      }
+      const live = this.units.filter((s) => !s.dropped);
       if (live.length === 1 && fs.existsSync(live[0].dir)) {
         return { cwd: live[0].dir, worktreePath: live[0].worktree ? live[0].dir : undefined };
       }
+      if (live.length === this.units.length && this.multi) return this.workspaceForUnits(t.cwd!);
       throw gone;
     }
 
@@ -370,6 +503,13 @@ export class TaskRun {
     const copyPath = (u: Unit) =>
       this.multi ? path.join(taskDir, u.rel) : u.worktree && isInside(u.dir, wtRoot) ? u.dir : this.taskDirFor(fallbackName);
 
+    // Metadados antigos podem guardar a cópia já removida dos repositórios sem alterações.
+    // Decide pelo lugar real das branches ativas, inclusive quando "trazer para o local" foi feito à mão.
+    const active = this.units.filter((u) => !u.dropped);
+    const restoreInMain = (active.length > 0 && (await Promise.all(active.map(async (u) =>
+      (await currentBranch(u.root)) === (u.branch ?? branch),
+    ))).every(Boolean)) || path.resolve(t.cwd ?? '') === path.resolve(t.repoRoot);
+
     for (const u of this.units) {
       const ub = u.branch ?? branch;
       await tryGit(u.root, ['worktree', 'prune']);
@@ -378,13 +518,23 @@ export class TaskRun {
       }
       if (u.dropped) {
         // A branch vazia foi removida no fim do turno anterior: recria, caso a conversa agora precise deste repositório.
-        u.created = true;
+        u.created = !(await branchExists(u.root, ub));
         u.dropped = false;
         u.touched = false;
-        if (u.worktree) {
-          await this.addWorktree(u, copyPath(u), ub);
+        if (u.worktree && !restoreInMain) {
+          const open = (await worktrees(u.root)).find(w => w.branch === ub && fs.existsSync(w.path));
+          if (open) {
+            u.dir = open.path;
+            u.worktree = path.resolve(u.dir) !== path.resolve(u.root);
+          } else {
+            const dir = copyPath(u);
+            if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) fs.unlinkSync(dir);
+            await this.addWorktree(u, dir, ub);
+          }
           u.fresh = false;
         } else {
+          u.dir = u.root;
+          u.worktree = false;
           await this.checkoutInPlace(u, ub);
         }
         continue;
@@ -426,10 +576,7 @@ export class TaskRun {
       this.copyTopLevelFiles(t.repoRoot, taskDir);
       return { cwd: taskDir, worktreePath: taskDir };
     }
-    throw new Error(
-      'Os repositórios da tarefa estão em lugares diferentes (uns no checkout local, outros na cópia). ' +
-        'Traga todos para o local ou use "Rodar de novo".',
-    );
+    return this.workspaceForUnits(taskDir);
   }
 
   private buildPlanPrompt(cwd: string): string {
@@ -726,6 +873,7 @@ export class TaskRun {
     try {
       const result = await bringLocal(t, this.settings.worktreeRoot, { assumeFinished: true });
       this.patch(result.patch);
+      if (result.patch.repoStates) this.units = result.patch.repoStates.map(s => ({ ...s, hasBranch: !s.dropped }));
       if (!result.checkedOut.length && !result.removed.length) {
         return undefined; // já estava tudo no seu checkout
       }
@@ -775,6 +923,7 @@ export class TaskRun {
     // Onde a branch já está aberta (checkout principal ou outro worktree), por repositório.
     const openAt = new Map<Unit, string>();
     for (const u of this.units) {
+      await tryGit(u.root, ['worktree', 'prune']);
       const found = u.hasBranch ? (await worktrees(u.root)).find((w) => w.branch === branch) : undefined;
       if (found) {
         openAt.set(u, found.path);
@@ -788,6 +937,7 @@ export class TaskRun {
       if (found) {
         u.dir = found;
         u.worktree = path.resolve(found) !== path.resolve(u.root);
+        await this.trackManagedCopy(u);
         return { cwd: found, worktreePath: u.worktree ? found : undefined };
       }
       if (t.useWorktree) {
@@ -807,20 +957,31 @@ export class TaskRun {
       return { cwd: t.repoRoot };
     }
     if (t.useWorktree) {
-      const busy = this.units.filter((u) => openAt.has(u));
+      const busy = this.units.filter((u) => openAt.has(u) &&
+        path.resolve(openAt.get(u)!) !== path.resolve(u.root) && !isInside(openAt.get(u)!, this.settings.worktreeRoot));
       if (busy.length) {
         throw new Error(
-          `A branch ${branch} já está aberta em ${busy.map((u) => this.label(u)).join(', ')} ` +
-            '(no seu checkout ou em outro worktree). Troque de branch nesses repositórios ou use outro nome.',
+          `A branch ${branch} está aberta em worktrees externos à extensão:\n` +
+          busy.map(u => `${this.label(u)}: ${openAt.get(u)}\nPara liberar após salvar suas alterações: git -C ${shellQuote(u.root)} worktree remove ${shellQuote(openAt.get(u)!)}`).join('\n'),
         );
       }
       const taskDir = this.taskDirFor(branch);
       fs.mkdirSync(taskDir, { recursive: true });
       for (const u of this.units) {
-        await this.addWorktree(u, path.join(taskDir, u.rel), branch);
+        const found = openAt.get(u);
+        if (found) {
+          u.dir = found;
+          u.worktree = path.resolve(found) !== path.resolve(u.root);
+          u.created = false;
+          await this.trackManagedCopy(u);
+          this.log(`[agent-tasks] ${this.label(u)}: reaproveitando ${found}\n`);
+        } else {
+          const dir = path.join(taskDir, u.rel);
+          if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) fs.unlinkSync(dir);
+          await this.addWorktree(u, dir, branch);
+        }
       }
-      this.copyTopLevelFiles(t.repoRoot, taskDir);
-      return { cwd: taskDir, worktreePath: taskDir };
+      return this.workspaceForUnits(taskDir);
     }
     for (const u of this.units) {
       await this.checkoutInPlace(u, branch);
@@ -858,10 +1019,25 @@ export class TaskRun {
     u.dir = dir;
     u.worktree = true;
     u.fresh = true;
+    await this.trackManagedCopy(u);
   }
 
   private async addWorktree(u: Unit, dir: string, branch: string): Promise<void> {
     fs.mkdirSync(path.dirname(dir), { recursive: true });
+    if (fs.existsSync(dir)) {
+      const registered = (await worktrees(u.root)).find(w => path.resolve(w.path) === path.resolve(dir) && w.branch === branch);
+      if (registered && (await currentBranch(dir)) === branch) {
+        u.dir = dir;
+        u.worktree = path.resolve(dir) !== path.resolve(u.root);
+        u.fresh = false;
+        await this.trackManagedCopy(u);
+        return;
+      }
+      // A pasta pode ter sobras de volumes Docker, arquivos do usuário ou outro checkout. Preserva tudo.
+      const existing = dir;
+      dir = fs.mkdtempSync(dir + '-recovered-');
+      this.log(`[agent-tasks] ${this.label(u)}: preservando a pasta existente ${existing}; nova cópia em ${dir}\n`);
+    }
     if (u.created) {
       this.log(`[agent-tasks] ${this.multi ? this.label(u) + ': c' : 'C'}riando branch ${branch} a partir de ${u.baseRef}\n`);
       await git(u.root, ['worktree', 'add', '-b', branch, dir, u.baseRef || 'HEAD']);
@@ -871,6 +1047,45 @@ export class TaskRun {
     u.dir = dir;
     u.worktree = true;
     u.fresh = true;
+    await this.trackManagedCopy(u);
+  }
+
+  private async trackManagedCopy(u: Unit): Promise<void> {
+    if (u.worktree && isInside(u.dir, this.settings.worktreeRoot)) {
+      u.startCommit ??= await headCommit(u.dir);
+      this.managedCopies.add(u);
+    }
+  }
+
+  /** Uma vista da pasta pai preserva o lugar real de cada checkout, sem mover/remover o trabalho de outra task. */
+  private workspaceForUnits(preferred: string): { cwd: string; worktreePath?: string } {
+    if (this.units.every(u => path.resolve(u.dir) === path.resolve(u.root))) return { cwd: this.task.repoRoot };
+    const together = this.units.every(u => path.resolve(u.dir) === path.resolve(preferred, u.rel));
+    let dir = together ? preferred : this.taskDirFor(this.task.branch ?? 'workspace') + '-view';
+    fs.mkdirSync(dir, { recursive: true });
+    if (!together && this.units.some(u => {
+      const dest = path.resolve(dir, u.rel);
+      try { return fs.existsSync(dest) && !fs.lstatSync(dest).isSymbolicLink() && dest !== path.resolve(u.dir); }
+      catch { return true; }
+    })) dir = fs.mkdtempSync(dir + '-recovered-');
+    if (!together) {
+      for (const u of this.units) {
+        const dest = path.resolve(dir, u.rel);
+        if (dest === path.resolve(u.dir)) continue;
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        let entry: fs.Stats | undefined;
+        try { entry = fs.lstatSync(dest); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+        if (entry?.isSymbolicLink()) {
+          if (path.resolve(path.dirname(dest), fs.readlinkSync(dest)) === path.resolve(u.dir)) continue;
+          fs.unlinkSync(dest);
+        } else if (entry) {
+          throw new Error(`A pasta ${dest} já existe e não é um link da tarefa. Preserve os arquivos e libere esse caminho.`);
+        }
+        fs.symlinkSync(path.resolve(u.dir), dest, process.platform === 'win32' ? 'junction' : 'dir');
+      }
+    }
+    this.copyTopLevelFiles(this.task.repoRoot, dir);
+    return { cwd: dir, worktreePath: dir };
   }
 
   private async checkoutInPlace(u: Unit, branch: string): Promise<void> {
@@ -984,6 +1199,7 @@ export class TaskRun {
   private async gitDirsOutside(cwd: string): Promise<string[]> {
     const dirs = new Set<string>();
     for (const u of this.units) {
+      if (!isInside(u.dir, cwd) && path.resolve(u.dir) !== path.resolve(cwd)) dirs.add(u.dir);
       const common = await gitCommonDir(u.dir);
       if (common && !common.startsWith(cwd)) {
         dirs.add(common);
@@ -1004,7 +1220,7 @@ export class TaskRun {
 
     if (t.agent === 'claude') {
       cmd = s.claude.command;
-      const mode = call.mode === 'plan' ? 'plan' : s.claude.permissionMode;
+      const mode = call.mode !== 'exec' ? 'plan' : s.claude.permissionMode;
       args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', mode];
       if (model) {
         args.push('--model', model);
@@ -1024,7 +1240,7 @@ export class TaskRun {
       } catch {
         // não existia
       }
-      const sandbox = call.mode === 'plan' ? 'read-only' : s.codex.sandbox;
+      const sandbox = call.mode !== 'exec' ? 'read-only' : s.codex.sandbox;
       // `codex exec resume` não aceita --sandbox/--add-dir: vão como configuração (-c).
       const sandboxArgs: string[] = [];
       if (sandbox === 'bypass') {
@@ -1099,17 +1315,23 @@ export class TaskRun {
         }
         const id = typeof ev.session_id === 'string' ? ev.session_id : ev.type === 'thread.started' ? ev.thread_id : undefined;
         if (typeof id === 'string') {
+          const changed = sessionId !== id;
           sessionId = id;
-          if (call.mode === 'exec') this.patch({ sessionId });
+          if (changed && call.mode === 'exec') this.patch({ sessionId });
         }
         if (t.agent === 'codex') {
           if (ev.type === 'error' || ev.type === 'turn.failed') {
             agentError = ev.message || ev.error?.message || 'Agente retornou erro';
             if (ev.type === 'turn.failed') resultIsError = true;
+            this.activity.event('error', agentError || 'Erro do agente');
             this.log(`Erro: ${agentError}\n`);
           }
+          if (ev.item?.type === 'command_execution' && ev.item.command) this.activity.event('tool', ev.item.command);
+          if (ev.item?.type === 'file_change') this.activity.event('tool', 'Alterando: ' + (ev.item.changes || []).map((c: any) => c.path).join(', '));
+          if (ev.item?.type === 'mcp_tool_call') this.activity.event('tool', 'MCP: ' + (ev.item.tool || ev.item.name || 'ferramenta'));
           if (ev.type === 'item.completed' && ev.item?.type === 'agent_message') {
             summary = ev.item.text;
+            this.activity.event('message', extractPullRequestDrafts(ev.item.text).summary || 'Textos de PR preparados');
           }
           this.log((ev.item?.text || ev.item?.command || ev.item?.aggregated_output || ev.message || ev.type) + '\n');
           return;
@@ -1120,8 +1342,10 @@ export class TaskRun {
         if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
           for (const c of ev.message.content) {
             if (c.type === 'text' && c.text?.trim()) {
+              this.activity.event('message', extractPullRequestDrafts(c.text).summary || 'Textos de PR preparados');
               this.log(`\n${c.text.trim()}\n`);
             } else if (c.type === 'tool_use') {
+              this.activity.event('tool', `${c.name}${describeToolInput(c.input)}`);
               this.log(`  → ${c.name}${describeToolInput(c.input)}\n`);
               // Modo plano no -p: o Claude grava o plano em ~/.claude/plans/*.md (ou entrega via ExitPlanMode).
               if (call.mode === 'plan') {
@@ -1160,8 +1384,9 @@ export class TaskRun {
         stderrTail = (stderrTail + text).slice(-8000);
         const id = stderrTail.match(/session id:\s*([0-9a-f-]{36})(?=\s|$)/i)?.[1];
         if (id) {
+          const changed = sessionId !== id;
           sessionId = id;
-          if (call.mode === 'exec') this.patch({ sessionId });
+          if (changed && call.mode === 'exec') this.patch({ sessionId });
         }
         this.log(text);
       });
@@ -1185,6 +1410,7 @@ export class TaskRun {
           }
         }
         const ok = code === 0 && !resultIsError && !this.cancelled;
+        this.child = undefined;
         this.log(`\n[agent-tasks] Processo terminou com código ${code}\n`);
         resolve({
           ok,

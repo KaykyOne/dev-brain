@@ -1,12 +1,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { canGeneratePullRequests } from './pullRequestDrafts';
 import { TaskQueueApi } from './queueApi';
 import { AGENT_LABEL } from './types';
 import { mediaRoot, page } from './webviewHtml';
 import { ownedCopies, taskRepos } from './worktree';
 
 const ALLOWED_COMMANDS = new Set([
+  'agentTasks.generatePullRequests',
+  'agentTasks.githubAccount',
   'agentTasks.newTask',
   'agentTasks.pause',
   'agentTasks.resume',
@@ -106,6 +109,7 @@ export class QueueViewProvider implements vscode.WebviewViewProvider {
       startedAt: t.startedAt,
       finishedAt: t.finishedAt,
       createdAt: t.createdAt,
+      canPR: canGeneratePullRequests(t),
       summary: t.summary ? t.summary.slice(0, 400) : '',
       error: t.status !== 'done' && t.error ? t.error.slice(0, 400) : '',
       committed: !!t.committed,
@@ -277,6 +281,7 @@ const SCRIPT = /* js */ `
       a.push('<span class="spacer"></span>');
       if (!t.cancelRequested) a.push(action('stop', 'agentTasks.cancel', 'Interromper', 'danger'));
     } else {
+      if (t.canPR) a.push(action('pullRequest', 'agentTasks.generatePullRequests', 'Gerar PRs'));
       a.push(action('chat', 'agentTasks.openChat', t.hasSession ? 'Abrir a conversa (continuar)' : 'Abrir a conversa'));
       if (t.local) {
         a.push(action('diff', 'agentTasks.showDiff', 'Ver alterações'));

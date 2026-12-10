@@ -54,6 +54,20 @@ export interface TaskMessage {
   loadContext?: boolean;
 }
 
+export interface TaskPullRequest {
+  path: string; branch: string; base?: string; title: string; body: string; headSha: string; publishedHeadSha?: string;
+  url?: string; account?: string; error?: string;
+}
+export interface PullRequestJob {
+  id: string; status: 'pending' | 'processing' | 'done' | 'failed' | 'cancelled'; updatedAt: string; workerId?: string; repository?: string; error?: string;
+}
+export interface ExecutionActivity {
+  phase: 'waiting' | 'preparing' | 'setup' | 'planning' | 'executing' | 'finalizing' | 'syncing' | 'finished';
+  detail: string; updatedAt: number;
+  phases: { phase: string; startedAt: number; durationMs?: number }[];
+  events: { at: number; kind: 'message' | 'tool' | 'error'; text: string }[];
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -86,6 +100,10 @@ export interface Task {
   cwd?: string;
   /** Repositórios do workspace e o estado de cada um. */
   repoStates?: RepoState[];
+  pullRequests?: TaskPullRequest[] | null;
+  prRequest?: PullRequestJob | null;
+  activity?: ExecutionActivity | null;
+  changedRepositories?: { path: string; branch?: string }[] | null;
   /** Worktree criado/usado pela tarefa (ausente se rodou no checkout principal). */
   worktreePath?: string;
   /** Commit em que a branch estava antes do agente começar. */

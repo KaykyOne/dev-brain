@@ -38,7 +38,7 @@ export interface TaskQueueApi extends vscode.Disposable {
   /** Versão completa da tarefa (com a conversa). */
   loadDetail(id: string): Promise<Task | undefined>;
   /** Atualiza onde a tarefa está nesta máquina (cópia apagada, branch trazida para o checkout local). */
-  updateLocalState(id: string, patch: Pick<Task, 'cwd' | 'worktreePath' | 'repoStates'>): void;
+  updateLocalState(id: string, patch: Pick<Task, 'cwd' | 'worktreePath' | 'repoStates' | 'pullRequests'>): void;
   /** Começa as próximas tarefas, se houver vaga. */
   pump(): void;
   /** Força uma sincronização (no modo DevBrain). */

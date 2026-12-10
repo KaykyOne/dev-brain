@@ -10,6 +10,8 @@ const { NewTaskPanel } = require('../out/newTaskPanel');
 const { ChatPanel } = require('../out/chatPanel');
 const { EditTaskPanel } = require('../out/editTaskPanel');
 const { QueueViewProvider } = require('../out/sidebarView');
+const { RemoteTaskQueue } = require('../out/remoteQueue');
+const { PullRequests } = require('../out/pullRequests');
 Module._load = originalLoad;
 const webview = { cspSource: 'test', asWebviewUri: () => 'test://media' };
 function script(html) { return html.match(/<script nonce=[^>]*>([\s\S]*?)<\/script>/)[1]; }
@@ -108,4 +110,45 @@ test('seletor de modelo: todas as opções ficam disponíveis, mesmo com um mode
  sel.value = ''; sel.listeners.change(); // "Padrão da CLI"
  assert.equal(inp.value, ''); assert.equal(inp.hidden, true);
  assert.equal(vm.runInContext("modelOptions({ suggestions: ['x'] })[0].id", ctx), 'x'); // reserva: lista simples de IDs
+});
+
+test('abrir o chat não inicia CLIs de consulta de uso em paralelo com a tarefa', async () => {
+ let usage = 0, renders = 0;
+ await ChatPanel.prototype.onMessage.call({ push: async () => { renders++; }, sendUsage: async () => { usage++; } }, { type: 'ready' });
+ assert.equal(renders, 1);
+ assert.equal(usage, 0);
+ await ChatPanel.prototype.onMessage.call({ sendUsage: async () => { usage++; } }, { type: 'usage', force: false });
+ assert.equal(usage, 1);
+});
+
+test('o chat de uma tarefa local em execução usa memória sem buscar detalhes remotos', async () => {
+ const task = { id:'task', status:'running', messages:[] };
+ let requests = 0;
+ const result = await RemoteTaskQueue.prototype.loadDetail.call({ live:new Map([['task',task]]), client:{ get:async () => { requests++; throw new Error('Não deve buscar'); } } }, 'task');
+ assert.equal(result,task);
+ assert.equal(requests,0);
+});
+
+test('tarefa antiga sem textos oferece preparar PRs sem repetir a implementação', async () => {
+ const original = stub.window.showInformationMessage;
+ let queued;
+ stub.window.showInformationMessage = async () => 'Preparar textos dos PRs';
+ const task = {id:'legacy',status:'done',hasSession:true,pullRequests:undefined};
+ const queue = {isLocal:()=>true,followUp:async(id,prompt)=>{queued={id,prompt}}};
+ try {
+  await new PullRequests({},()=>queue).create(task);
+  assert.equal(queued.id,'legacy');
+  assert.match(queued.prompt,/Não refaça a implementação/);
+  assert.match(queued.prompt,/agent-tasks-prs/);
+ } finally {stub.window.showInformationMessage=original;}
+});
+
+test('recusar preparação em tarefa antiga não executa nada', async () => {
+ const original = stub.window.showInformationMessage;
+ stub.window.showInformationMessage = async () => undefined;
+ let calls=0;
+ try {
+  await new PullRequests({},()=>({isLocal:()=>true,followUp:async()=>calls++})).create({id:'legacy',status:'done',hasSession:true});
+  assert.equal(calls,0);
+ } finally {stub.window.showInformationMessage=original;}
 });

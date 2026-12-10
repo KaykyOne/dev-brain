@@ -232,7 +232,7 @@ export class LocalTaskQueue implements TaskQueueApi {
     this.pump();
   }
 
-  updateLocalState(id: string, patch: Pick<Task, 'cwd' | 'worktreePath' | 'repoStates'>): void {
+  updateLocalState(id: string, patch: Pick<Task, 'cwd' | 'worktreePath' | 'repoStates' | 'pullRequests'>): void {
     const t = this.get(id);
     if (t) {
       Object.assign(t, patch);
@@ -284,7 +284,8 @@ export class LocalTaskQueue implements TaskQueueApi {
       (r) =>
         r.status === 'running' &&
         r.repoRoot === task.repoRoot &&
-        (((task.followUp ? task.branch : task.requestedBranch) && r.branch === (task.followUp ? task.branch : task.requestedBranch)) || (!r.useWorktree && !task.useWorktree)),
+        (((task.followUp ? task.branch : task.requestedBranch) &&
+          (r.branch ?? r.requestedBranch) === (task.followUp ? task.branch : task.requestedBranch)) || (!r.useWorktree && !task.useWorktree)),
     );
   }
 

@@ -4,6 +4,7 @@ import * as path from 'path';
 import { branchExists, currentBranch, git, isClean, tryGit, worktrees } from './git';
 import { RepoState, Task } from './types';
 import { repoLabel } from './workspace';
+import { acquireRepoLease } from './repoLease';
 
 /** Há alterações não commitadas em cópias da tarefa: só segue com `force` (descarta as alterações). */
 export class DirtyCopyError extends Error {
@@ -111,7 +112,7 @@ export interface RemoveResult {
  * Apaga a cópia da tarefa (as pastas de trabalho) e mantém a branch (e os commits) no repositório.
  * Não mexe em tarefa em execução. Com alterações não commitadas, falha com DirtyCopyError, a menos que `force`.
  */
-export async function removeCopies(
+async function removeCopiesUnlocked(
   task: Task,
   worktreeRoot: string,
   opts: { force?: boolean; assumeFinished?: boolean } = {},
@@ -155,7 +156,7 @@ export interface BringResult extends RemoveResult {
  * Como uma branch não pode estar aberta em dois lugares, a cópia da tarefa é apagada antes
  * (a branch e os commits ficam). Se o checkout tiver alterações não commitadas, não faz nada.
  */
-export async function bringLocal(
+async function bringLocalUnlocked(
   task: Task,
   worktreeRoot: string,
   /** `assumeFinished`: usado pelo próprio runner no fim da rodada, quando a tarefa ainda consta como em execução. */
@@ -208,7 +209,7 @@ export async function bringLocal(
     throw new Error(problems.join('\n'));
   }
 
-  const removed = await removeCopies(task, worktreeRoot, opts);
+  const removed = await removeCopiesUnlocked(task, worktreeRoot, opts);
   const checkedOut: string[] = [];
   for (const r of toCheckout) {
     const branch = branchOf(r);
@@ -223,13 +224,33 @@ export async function bringLocal(
     }
   }
 
-  // Mantém no estado os repositórios que ficaram sem branch (dropped); os demais passam a usar o checkout original.
+  // Inclusive os repositórios descartados passam a apontar para o local na próxima continuação.
   const moved = (r: RepoState): RepoState => ({ ...r, worktree: false, dir: r.root });
-  const states: RepoState[] = task.repoStates?.length ? task.repoStates.map((r) => (r.dropped ? r : moved(r))) : repos.map(moved);
+  const states: RepoState[] = task.repoStates?.length ? task.repoStates.map(moved) : repos.map(moved);
   return {
     ...removed,
     checkedOut,
     alreadyThere,
     patch: { cwd: multi ? task.repoRoot : repos[0].root, worktreePath: undefined, repoStates: states },
   };
+}
+
+/** Ações manuais também respeitam a execução que possa ter reaproveitado cópias de uma tarefa antiga. */
+async function withIdleRepos<T>(task: Task, storage: string, assumeFinished: boolean | undefined, action: () => Promise<T>): Promise<T> {
+  if (assumeFinished) return action(); // O runner já detém o lease durante a sincronização.
+  if (task.status === 'running' || task.status === 'queued') throw new Error('A tarefa está na fila ou em execução. Espere terminar.');
+  const roots = [...new Set(taskRepos(task).map(r => r.root))];
+  if (!roots.length) return action();
+  const release = await acquireRepoLease(roots, storage, task.id, () => false, () => {
+    throw new Error('Há outra tarefa usando estes repositórios. Aguarde ela terminar antes de mover ou apagar cópias.');
+  });
+  try { return await action(); } finally { release?.(); }
+}
+
+export function removeCopies(task: Task, root: string, opts: { force?: boolean; assumeFinished?: boolean } = {}): Promise<RemoveResult> {
+  return withIdleRepos(task, root, opts.assumeFinished, () => removeCopiesUnlocked(task, root, opts));
+}
+
+export function bringLocal(task: Task, root: string, opts: { force?: boolean; assumeFinished?: boolean } = {}): Promise<BringResult> {
+  return withIdleRepos(task, root, opts.assumeFinished, () => bringLocalUnlocked(task, root, opts));
 }
