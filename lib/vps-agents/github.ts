@@ -2,7 +2,7 @@ import "server-only";
 
 import { randomUUID } from "node:crypto";
 
-import { and, eq, inArray, lt, ne, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, ne, or } from "drizzle-orm";
 import { z } from "zod";
 
 import { db } from "@/db";
@@ -14,6 +14,9 @@ import { workspaceFolderPattern, workspacePathsOverlap } from "./workspace-paths
 const repository = z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/)
   .refine((value) => !value.endsWith("/.") && !value.endsWith("/.."));
 const branch = z.string().min(1).max(200).refine(isValidBranchName);
+const publicRepository = z.string().trim().max(210).regex(/^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\/?$/i)
+  .transform((url) => url.replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "").replace(/\.git$/i, ""))
+  .pipe(repository);
 const repo = z.object({ name: repository, branch, private: z.boolean() });
 
 export const githubBrowserAction = z.discriminatedUnion("action", [
@@ -21,7 +24,9 @@ export const githubBrowserAction = z.discriminatedUnion("action", [
   z.object({ action: z.literal("add"), label: z.string().trim().min(1).max(60) }),
   z.object({ action: z.enum(["connect", "cancel", "refresh", "disconnect"]), id: z.uuid() }),
   z.object({ action: z.literal("bind"), projectId: z.uuid(), id: z.uuid().optional(), profileId: z.uuid(), repository, branch, folder: z.string().regex(workspaceFolderPattern) }),
-  z.object({ action: z.literal("unbind"), projectId: z.uuid(), id: z.uuid() }),
+  z.object({ action: z.literal("clonePublic"), projectId: z.uuid(), url: publicRepository,
+    branch: branch.or(z.literal("")).default(""), folder: z.string().regex(workspaceFolderPattern) }),
+  z.object({ action: z.enum(["unbind", "deleteRepository", "retryClone"]), projectId: z.uuid(), id: z.uuid() }),
 ]);
 
 export const githubWorkerAction = z.discriminatedUnion("action", [
@@ -37,7 +42,8 @@ export const githubWorkerAction = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("githubRepository"), runner: z.string().min(1).max(100), id: z.uuid(),
-    result: z.enum(["ready", "failed"]),
+    result: z.enum(["ready", "failed", "deleted", "deleteFailed"]),
+    branch: branch.optional(),
   }),
 ]);
 
@@ -83,31 +89,45 @@ export async function applyGithubAction(ownerId: string, input: z.infer<typeof g
     return true;
   }
 
-  if (input.action === "bind" || input.action === "unbind") {
+  if ("projectId" in input) {
     return db.transaction(async (tx) => {
       const [project] = await tx.select({ id: projects.id }).from(projects)
         .where(and(eq(projects.ownerId, ownerId), eq(projects.id, input.projectId))).limit(1).for("update");
       if (!project) return false;
-      if (input.action === "unbind") {
-        const [removed] = await tx.delete(bindings).where(and(eq(bindings.projectId, input.projectId),
-          eq(bindings.id, input.id))).returning({ id: bindings.id });
-        return !!removed;
+      if (input.action === "unbind" || input.action === "deleteRepository" || input.action === "retryClone") {
+        const match = and(eq(bindings.projectId, input.projectId), eq(bindings.id, input.id));
+        if (input.action === "unbind") {
+          const [removed] = await tx.delete(bindings).where(and(match, inArray(bindings.status, ["ready", "failed", "queued"])))
+            .returning({ id: bindings.id });
+          return !!removed;
+        }
+        const deleting = input.action === "deleteRepository";
+        const [updated] = await tx.update(bindings).set({ status: deleting ? "deleting" : "queued", runner: null })
+          .where(and(match, inArray(bindings.status, deleting ? ["queued", "ready", "failed", "deleteFailed"] : ["failed"])))
+          .returning({ id: bindings.id });
+        return !!updated;
       }
-      const [account] = await tx.select({ repositories: profiles.repositories }).from(profiles)
-        .where(and(eq(profiles.id, input.profileId), eq(profiles.ownerId, ownerId),
-          inArray(profiles.status, ["connected", "refresh"]))).limit(1);
-      if (!account?.repositories.some((item) => item.name === input.repository)) return false;
+      if (input.action !== "bind" && input.action !== "clonePublic") return false;
+      if (input.action === "bind") {
+        const [account] = await tx.select({ repositories: profiles.repositories }).from(profiles)
+          .where(and(eq(profiles.id, input.profileId), eq(profiles.ownerId, ownerId),
+            inArray(profiles.status, ["connected", "refresh"]))).limit(1);
+        if (!account?.repositories.some((item) => item.name === input.repository)) return false;
+      }
+      const id = input.action === "bind" ? input.id : undefined;
       const [otherRepos, files] = await Promise.all([
         tx.select({ id: bindings.id, folder: bindings.folder }).from(bindings).where(eq(bindings.projectId, input.projectId)),
         tx.select({ path: vpsWorkspaceFiles.path }).from(vpsWorkspaceFiles).where(eq(vpsWorkspaceFiles.projectId, input.projectId)),
       ]);
-      if (otherRepos.some((item) => item.id !== input.id && item.folder === input.folder)
+      if (otherRepos.some((item) => item.id !== id && item.folder === input.folder)
         || files.some(({ path }) => workspacePathsOverlap(path, input.folder))) return false;
-      const values = { profileId: input.profileId, repository: input.repository, branch: input.branch,
+      const values = { profileId: input.action === "bind" ? input.profileId : null,
+        repository: input.action === "bind" ? input.repository : input.url, branch: input.branch,
         folder: input.folder, status: "queued" as const };
-      if (input.id) {
+      if (id) {
         const [updated] = await tx.update(bindings).set({ ...values, id: randomUUID(), runner: null })
-          .where(and(eq(bindings.projectId, input.projectId), eq(bindings.id, input.id))).returning({ id: bindings.id });
+          .where(and(eq(bindings.projectId, input.projectId), eq(bindings.id, id),
+            inArray(bindings.status, ["ready", "failed", "queued"]))).returning({ id: bindings.id });
         return !!updated;
       }
       if (otherRepos.length >= 50) return false;
@@ -127,7 +147,7 @@ export async function applyGithubAction(ownerId: string, input: z.infer<typeof g
   return rows.length > 0;
 }
 
-export async function claimGithubWork(ownerId: string, runner: string) {
+export async function claimGithubWork(ownerId: string, runner: string, repositoryFiles: boolean) {
   return db.transaction(async (tx) => {
     await tx.update(profiles).set({ status: "failed", runner: null, deviceCode: null })
       .where(and(eq(profiles.ownerId, ownerId), eq(profiles.status, "connecting"),
@@ -143,16 +163,22 @@ export async function claimGithubWork(ownerId: string, runner: string) {
       return { action, id: account.id, login: account.login };
     }
 
-    const [repo] = await tx.select({ id: bindings.id, profileId: bindings.profileId,
+    const [repo] = await tx.select({ id: bindings.id, profileId: bindings.profileId, status: bindings.status,
       repository: bindings.repository, branch: bindings.branch, folder: bindings.folder, slug: projects.slug }).from(bindings)
       .innerJoin(projects, eq(bindings.projectId, projects.id))
-      .innerJoin(profiles, eq(profiles.id, bindings.profileId))
-      .where(and(eq(profiles.ownerId, ownerId), eq(profiles.status, "connected"),
-        inArray(bindings.status, ["queued", "preparing"])))
+      .leftJoin(profiles, eq(profiles.id, bindings.profileId))
+      .where(and(eq(projects.ownerId, ownerId), or(
+        repositoryFiles ? eq(bindings.status, "deleting") : undefined,
+        and(inArray(bindings.status, ["queued", "preparing"]), or(
+          repositoryFiles ? isNull(bindings.profileId) : undefined,
+          and(eq(profiles.ownerId, ownerId), eq(profiles.status, "connected")),
+        )),
+      )))
       .limit(1).for("update", { of: bindings, skipLocked: true });
     if (!repo) return null;
-    await tx.update(bindings).set({ status: "preparing", runner }).where(eq(bindings.id, repo.id));
-    return { action: "clone" as const, ...repo };
+    const deleting = repo.status === "deleting";
+    await tx.update(bindings).set({ status: deleting ? "deleting" : "preparing", runner }).where(eq(bindings.id, repo.id));
+    return { ...repo, action: deleting ? "deleteRepository" as const : "clone" as const };
   });
 }
 
@@ -166,10 +192,14 @@ export async function updateGithubWork(ownerId: string, input: z.infer<typeof gi
       : { deviceCode: input.deviceCode ?? null }).where(match).returning({ id: profiles.id });
     return !!row;
   }
-  const [row] = await db.update(bindings).set({ status: input.result, runner: null })
-    .where(and(eq(bindings.id, input.id), eq(bindings.runner, input.runner), eq(bindings.status, "preparing"),
-      inArray(bindings.profileId, db.select({ id: profiles.id }).from(profiles).where(eq(profiles.ownerId, ownerId)))))
-    .returning({ id: bindings.id });
+  const deleting = input.result === "deleted" || input.result === "deleteFailed";
+  const match = and(eq(bindings.id, input.id), eq(bindings.runner, input.runner),
+    eq(bindings.status, deleting ? "deleting" : "preparing"),
+    inArray(bindings.projectId, db.select({ id: projects.id }).from(projects).where(eq(projects.ownerId, ownerId))));
+  const [row] = input.result === "deleted"
+    ? await db.delete(bindings).where(match).returning({ id: bindings.id })
+    : await db.update(bindings).set({ status: input.result, runner: null, branch: input.branch })
+      .where(match).returning({ id: bindings.id });
   return !!row;
 }
 
@@ -177,12 +207,12 @@ export async function githubProjectBindings(ownerId: string, includeInactive = f
   return db.select({ slug: projects.slug, projectId: projects.id, id: bindings.id, folder: bindings.folder, profileId: bindings.profileId,
     repository: bindings.repository, branch: bindings.branch, status: bindings.status, profileStatus: profiles.status, login: profiles.login }).from(bindings)
     .innerJoin(projects, eq(bindings.projectId, projects.id))
-    .innerJoin(profiles, eq(bindings.profileId, profiles.id))
-    .where(and(eq(projects.ownerId, ownerId), eq(profiles.ownerId, ownerId), includeInactive ? undefined : eq(projects.active, true)));
+    .leftJoin(profiles, eq(bindings.profileId, profiles.id))
+    .where(and(eq(projects.ownerId, ownerId), or(isNull(bindings.profileId), eq(profiles.ownerId, ownerId)), includeInactive ? undefined : eq(projects.active, true)));
 }
 
 export function isReadyGithubProject(binding: Awaited<ReturnType<typeof githubProjectBindings>>[number]) {
-  return binding.status === "ready" && ["connected", "refresh"].includes(binding.profileStatus);
+  return binding.status === "ready" && (!binding.profileId || binding.profileStatus === "connected" || binding.profileStatus === "refresh");
 }
 
 export function groupGithubBindings(bindings: Awaited<ReturnType<typeof githubProjectBindings>>) {

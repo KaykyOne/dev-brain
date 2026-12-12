@@ -6,6 +6,8 @@ import { validVpsBranchName } from "./branch-name.mjs";
 import { runContainer, workspaceVolume } from "./docker.mjs";
 import { githubStateRoot, prepareGithubCheckout, profileEnv } from "./github.mjs";
 import { readTaskDiff } from "./task-diff.mjs";
+import { runTaskFiles } from "./task-files.mjs";
+import { streamCommand } from "./stream-command.mjs";
 import { githubCachePath } from "./workspace.mjs";
 
 const noCredentials = {
@@ -31,9 +33,10 @@ function git(dir, args, options) {
   return execute("git", ["-C", dir, "-c", "core.hooksPath=/dev/null", ...args], options);
 }
 
-async function cacheDirectory(binding) {
+async function cacheDirectory(binding, repair) {
   const cache = join(githubStateRoot, githubCachePath(binding));
   if (!await stat(join(cache, "HEAD")).then(() => true, () => false)) {
+    if (!repair) throw safeError("Clone local indisponível.");
     try { await prepareGithubCheckout(binding); } catch { throw safeError("Não foi possível buscar o checkout no GitHub."); }
   }
   return cache;
@@ -137,10 +140,32 @@ async function publish(temp, binding, draft, previousPublication) {
   return { type: "published", url: result };
 }
 
-export async function runProjectWork(work, config) {
+export async function runProjectWork(work, config, sendDownload) {
   if (work.kind === "diff" || work.kind === "patch") return readTaskDiff(work, config);
   try {
-    const cache = await cacheDirectory(work.binding);
+    if (work.kind === "taskTree" || work.kind === "taskDownload") return await runTaskFiles(work, config, sendDownload);
+    const cache = await cacheDirectory(work.binding, work.kind !== "size" && work.kind !== "download");
+    if (work.kind === "size") {
+      const usage = await execute("du", ["-sk", "--", cache]);
+      const bytes = Number(usage.toString().split(/\s/, 1)[0]) * 1024;
+      if (!Number.isSafeInteger(bytes) || bytes < 0) throw safeError("Tamanho do clone indisponível.");
+      return { type: "size", bytes };
+    }
+    if (work.kind === "download") {
+      const spec = "refs/heads/" + work.binding.branch + ":" + work.path;
+      const type = await git(cache, ["cat-file", "-t", spec]).catch(() => null);
+      if (type?.toString().trim() !== "blob") throw safeError("Arquivo indisponível na branch configurada.");
+      const size = Number((await git(cache, ["cat-file", "-s", spec])).toString().trim());
+      if (!Number.isSafeInteger(size) || size < 0) throw safeError("Tamanho do arquivo indisponível.");
+      const transfer = streamCommand("git", ["-C", cache, "cat-file", "blob", spec], { env: noCredentials });
+      try {
+        await sendDownload(work.id, transfer.stdout, size);
+        if (!await transfer.finished) throw safeError("Leitura do arquivo interrompida.");
+        return { type: "download" };
+      } finally {
+        transfer.stop();
+      }
+    }
     if (work.kind !== "pr") return await browseRepository(cache, work.binding.branch, work.kind, work.path);
     const temp = await mkdtemp("/tmp/devbrain-pr-");
     try {

@@ -7,15 +7,15 @@ import { formatDuration } from "@/components/tasks/task-meta";
 import { Button } from "@/components/ui/button";
 import { interruptVpsTask } from "@/lib/vps-agents/actions";
 
-export function RefreshVpsTasks({ active }: { active: boolean }) {
+export function RefreshVpsTasks({ active, interval }: { active: boolean; interval?: number }) {
   const router = useRouter();
 
   useEffect(() => {
     const timer = setInterval(() => {
       if (!document.hidden) router.refresh();
-    }, active ? 4_000 : 20_000);
+    }, interval ?? (active ? 4_000 : 20_000));
     return () => clearInterval(timer);
-  }, [active, router]);
+  }, [active, interval, router]);
 
   return null;
 }

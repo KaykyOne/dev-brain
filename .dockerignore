@@ -10,5 +10,6 @@ Dockerfile
 .dockerignore
 data
 context
+integracoes
 deploy.config.json
 .autodeploy-last.log

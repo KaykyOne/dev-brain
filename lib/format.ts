@@ -45,3 +45,15 @@ export const formatTokens = (value: number) => compact.format(value);
 
 const percent = new Intl.NumberFormat("pt-BR", { style: "percent", maximumFractionDigits: 0 });
 export const formatPercent = (ratio: number) => percent.format(ratio);
+
+const fileSize = new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 1 });
+
+export function formatStorageSize(bytes: number) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let index = 0;
+  while (bytes >= 1024 && index < units.length - 1) {
+    bytes /= 1024;
+    index++;
+  }
+  return fileSize.format(bytes) + " " + units[index];
+}

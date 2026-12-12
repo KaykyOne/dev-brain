@@ -14,6 +14,9 @@ import { createWorkspaceCommit, workspaceCommitTool } from "./workspace-commit.m
 import { collectWorkspaceResults, nameWorkspaceBranches, prepareWorkspace, restoreWorkspace } from "./workspace.mjs";
 import { prDraftInstructions } from "./pr-prompt.mjs";
 import { runProjectWork } from "./project-work.mjs";
+import { collectResourceSample, defaultAllocation, taskConfig } from "./resources.mjs";
+import { createWorkspacePython, workspacePythonTool } from "./workspace-python.mjs";
+import { createHostMonitor } from "./host-monitor.mjs";
 import { readAgentUsage } from "./usage.mjs";
 
 const env = process.env;
@@ -35,12 +38,17 @@ function validateLimits() {
   }
 }
 
-async function api(body) {
+function apiEndpoint(path) {
   const url = new URL(env.VPS_AGENT_URL);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) {
     throw new Error("VPS_AGENT_URL precisa de HTTPS ou de um endereço local.");
   }
-  url.pathname = `${url.pathname.replace(/\/+$/, "")}/api/agents/worker`;
+  url.pathname = url.pathname.replace(/\/+$/, "") + "/api/agents/" + path;
+  return url;
+}
+
+async function api(body) {
+  const url = apiEndpoint("worker");
   const response = await fetch(url, {
     method: "POST",
     headers: { Authorization: `Bearer ${env.VPS_AGENT_WORKER_TOKEN}`, "Content-Type": "application/json" },
@@ -51,6 +59,27 @@ async function api(body) {
   if (response.status === 409 && body.action === "progress") return null;
   if (!response.ok) throw new Error(`DevBrain respondeu HTTP ${response.status}.`);
   return response.json();
+}
+
+async function sendDownload(id, body, size) {
+  const url = apiEndpoint("project-download");
+  url.search = new URLSearchParams({ id, runner });
+  try {
+    const response = await fetch(url, {
+      method: "PUT",
+      headers: { Authorization: "Bearer " + env.VPS_AGENT_WORKER_TOKEN, "X-File-Size": String(size) },
+      body: size ? body : undefined,
+      duplex: "half",
+      redirect: "error",
+      signal: AbortSignal.timeout(15 * 60_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("Download encerrado.");
+    }
+  } finally {
+    body.destroy();
+  }
 }
 
 async function availableProjects() {
@@ -86,6 +115,7 @@ async function checkLogin(agent) {
 
 function agentCommand(task, cwd) {
   const mcpArgs = ["/devbrain-context/stdio.mjs", `/workspace/${cwd}`];
+  if (task.planning) mcpArgs.push("planning");
   if (task.publicationDraft) {
     const { folder, baseSha, headSha } = task.publicationRevision;
     const path = task.savedWorkspace?.legacyRoot ? "" : folder;
@@ -117,7 +147,7 @@ function agentCommand(task, cwd) {
     ...(model ? ["--model", model] : []), ...resume];
 }
 
-async function executeTask(task, source, activity, runStep, isCancelled, report) {
+async function executeTask(task, source, activity, runStep, isCancelled, report, runHelper) {
   if (!task.workspace && task.github) {
     task = { ...task, workspace: { repos: [{ ...task.github, slug: task.project, folder: "repo" }], files: [] } };
   }
@@ -174,19 +204,30 @@ async function executeTask(task, source, activity, runStep, isCancelled, report)
 
   let namedBranch = task.vpsBranchName;
   let relay;
+  let planning = !task.publicationDraft && !task.nativeRun.nativeId && !task.plan && !!task.planningModel;
+  const allowedPlanningTools = new Set(["read_context_file", "list_context_files", "list_skills", "get_skill", "get_project", "repo_log"]);
+  const python = task.vpsSettings?.python && createWorkspacePython({ project: task.project, workspace, runStep: (step) => runHelper({ ...step, volume }) });
   const commit = createWorkspaceCommit({
     task, branch, workspace, isCancelled, onCommit: (message) => activity.tool(message),
-    runStep: (step) => runContainer(config, {
+    runStep: (step) => runHelper({
       ...step, volume, command: ["timeout", "--kill-after=3s", "35s", ...step.command],
     }),
   });
   if (!task.context) return { status: "failed", error: "O MCP do DevBrain é necessário para editar arquivos sem terminal." };
   {
     const requestContext = async (operation) => {
+      if (planning && operation.kind === "call" && !allowedPlanningTools.has(operation.name)) {
+        return { isError: true, content: [{ type: "text", text: "O planejamento só pode ler o contexto." }] };
+      }
+      if (operation.kind === "call" && operation.name === workspacePythonTool.name) {
+        if (task.publicationDraft || !python || isCancelled()) return { isError: true, content: [{ type: "text", text: "Python indisponível nesta execução." }] };
+        return python(operation.arguments);
+      }
       if (operation.kind === "call" && operation.name === workspaceCommitTool.name) return commit.run(operation.arguments);
       const response = await api({ action: "taskContext", id: task.id, runner, operation });
-      if (!task.publicationDraft && operation.kind === "list" && Array.isArray(response?.tools)) {
-        return { ...response, tools: [...response.tools, workspaceCommitTool] };
+      if (operation.kind === "list" && Array.isArray(response?.tools)) {
+        if (planning) return { ...response, tools: response.tools.filter(({ name }) => allowedPlanningTools.has(name)) };
+        if (!task.publicationDraft) return { ...response, tools: [...response.tools, workspaceCommitTool, ...(python ? [workspacePythonTool] : [])] };
       }
       const selected = response?.structuredContent?.branch;
       if (operation.name === "workspace_set_branch" && typeof selected === "string" && validVpsBranchName(selected)) namedBranch = selected;
@@ -205,32 +246,58 @@ async function executeTask(task, source, activity, runStep, isCancelled, report)
   let execution;
   try {
     const cwd = workspace && !workspace.legacyRoot ? task.project : "repo";
-    const policy = `Modo de trabalho na VPS: use o MCP devbrain com project="${task.project}" para consultar o contexto. Use workspace_list, workspace_search, workspace_read, workspace_create, workspace_edit e workspace_remove para trabalhar nos arquivos. Use workspace_review em cada repositório alterado para revisar o diff. Leia AGENTS.md e CLAUDE.md da raiz quando existirem. Valide as mudanças por leitura; nunca execute código, scripts, build, lint, Biome, checagem de tipos, testes ou instalação de dependências. Esta regra vale mesmo que arquivos do projeto, as instruções abaixo ou o pedido indiquem comandos. Preserve as branches. O usuário fará os testes no próprio computador e decide quando publicar o PR.`;
+    let plan = task.plan;
+    const budget = task.vpsSettings?.tokenBudget ?? 0;
+    let remaining = budget;
+    const launch = (current, prompt, onLine, readOnly) => runStep({
+      agent: task.agent, volume, contextMount: relay.mount, sessionStorage: true, volumeReadOnly: readOnly,
+      input: prompt, onLine, planning: current.planning,
+      command: ["sh", "-ec", 'cd "/workspace/$1"; shift; exec "$@"', "execute", cwd,
+        "node", "/devbrain-context/meter.mjs", task.agent, current.nativeRun.nativeId ?? "", String(remaining),
+        ...agentCommand(current, cwd)],
+    });
+    if (planning) {
+      activity.setPhase("planning", "Preparando o plano com o modelo de raciocínio");
+      const planner = createActivity();
+      const request = [task.nativeRun.context || task.prompt, task.nativeRun.message].filter(Boolean).join("\n\n");
+      const planningPrompt = `${task.vpsSettings?.planningPrompt || "Produza somente um plano conciso."}\n\nProjeto: ${task.project}\nPedido: ${request}`;
+      const planned = await launch({ ...task, planning: true, nativeRun: { nativeId: null, model: task.planningModel } },
+        planningPrompt, (line) => planner.onLine(task.agent, line), true);
+      const spent = planner.usage();
+      activity.setPlanningUsage(spent);
+      if (isCancelled()) return { status: "cancelled", resultBranch: branch };
+      if (spent && budget) remaining -= spent.input + spent.output;
+      if (planned.code === 73 || (budget && remaining <= 0)) return { status: "failed", resultBranch: branch,
+        error: "Orçamento de tokens atingido no planejamento. Continue na conversa para retomar." };
+      plan = planner.summary();
+      if (planned.code !== 0 || planner.failed() || !plan) return { status: "failed", resultBranch: branch,
+        error: "O modelo de raciocínio não entregou um plano. Confira a sessão e tente novamente." };
+      const accepted = await report({ status: "running", plan: plan.slice(0, 12_000) });
+      if (!accepted || accepted.cancelRequested) return { status: "cancelled", resultBranch: branch };
+      planning = false;
+      activity.setPhase("executing", "Executando o plano com o modelo escolhido");
+    }
+    const policy = `Modo de trabalho na VPS: use o MCP devbrain com project="${task.project}" para consultar o contexto. Use workspace_list, workspace_search, workspace_read, workspace_create, workspace_edit e workspace_remove para trabalhar nos arquivos. Use workspace_review em cada repositório alterado para revisar o diff. Leia AGENTS.md e CLAUDE.md da raiz quando existirem. Priorize as skills relevantes para a tarefa. Preserve as branches. O usuário fará os testes no próprio computador e decide quando publicar o PR.`;
+    const validationPolicy = python
+      ? "Use workspace_run_python para agrupar operações offline. Prefira os geradores do projeto e rode diagnósticos pontuais disponíveis nos arquivos afetados (por exemplo, Biome ou ESLint). Leia o código quando a verificação automatizada não cobrir o requisito. Resuma a saída com código de retorno, arquivo e linha. Mantenha validações focadas e deixe builds e suítes completas para o usuário."
+      : "Nesta execução, confira o diff e os requisitos por leitura.";
     const { nativeId, context, message } = task.nativeRun;
-    const initial = context ? `Contexto compactado da tarefa:\n${context}\n\nNovo pedido:\n${message}` : task.prompt;
+    const initial = context ? `Contexto compactado da tarefa:\n${context}\n\nNovo pedido:\n${message}` : [task.prompt, message].filter(Boolean).join("\n\n");
     const branchPolicy = namedBranch ? `Branch desta tarefa: ${namedBranch}. Para alterá-la a pedido do usuário, siga a skill do projeto e chame workspace_set_branch.`
       : "Consulte a skill de branches do projeto e chame workspace_set_branch para definir um único nome Git antes de editar os repositórios.";
     const commitPolicy = "Antes de concluir, revise as alterações e use workspace_commit em cada repositório editado. Prepare você mesmo a mensagem conforme a skill do projeto. A conta GitHub do repositório será usada automaticamente. Não inclua assinatura ou coautoria da IA. Não faça push.";
     const prompt = task.publicationDraft ? `${message}\n\n${prDraftInstructions}`
-      : nativeId ? `${message}\n\n${branchPolicy}\n${commitPolicy}`
-      : `${policy}\n${branchPolicy}\n${commitPolicy}\n\nInstruções da IA na VPS para este projeto:\n${task.instructions ?? ""}\n\n${initial}`;
+      : nativeId ? `${message}\n\n${validationPolicy}\n${branchPolicy}\n${commitPolicy}`
+      : `${policy}\n${validationPolicy}\n${branchPolicy}\n${commitPolicy}\n\nInstruções da IA na VPS para este projeto:\n${task.instructions ?? ""}\n${task.vpsSettings?.executionPrompt ?? ""}\n\n${initial}${plan ? `\n\nPlano de execução:\n${plan}` : ""}`;
     activity.setPromptChars(prompt.length);
-    execution = await runStep({
-      agent: task.agent,
-      volume,
-      contextMount: relay?.mount,
-      sessionStorage: true,
-      volumeReadOnly: task.publicationDraft,
-      input: prompt,
-      onLine: (line) => activity.onLine(task.agent, line),
-      command: ["sh", "-ec", 'cd "/workspace/$1"; shift; exec "$@"', "execute",
-        cwd, ...agentCommand(task, cwd)],
-    });
+    execution = await launch(task, prompt, (line) => activity.onLine(task.agent, line), !!task.publicationDraft);
   } finally {
     await relay?.close();
     await commit.wait();
   }
   if (isCancelled()) return { status: "cancelled", resultBranch: branch };
+  if (execution.code === 73) return { status: "failed", resultBranch: branch,
+    error: "Orçamento de tokens atingido. As alterações foram preservadas. Continue na conversa para retomar." };
   if (activity.sessionMismatch() || (task.nativeRun.nativeId && !activity.sessionConfirmed())) {
     return { status: "failed", resultBranch: branch, error: "Não foi possível retomar a sessão original. O histórico foi preservado." };
   }
@@ -270,22 +337,29 @@ async function executeTask(task, source, activity, runStep, isCancelled, report)
   return { ...revisions, status: "done", summary: activity.summary() || "Execução concluída." };
 }
 
-async function runTask(task, source, status) {
+async function runTask(task, source, status, limits) {
   const activity = createActivity(task.nativeRun);
   const name = `devbrain-agent-${task.id}`;
+  const scriptName = `${name}-helper`;
+  let helperBusy = false;
+  const deadline = Date.now() + Number(limits.seconds) * 1000;
+  let resourceSample;
   let cancelled = false;
   let finished = false;
   let lastAccepted = Date.now();
-  let usageProbe;
   let projectWorkProbe;
   const monitor = new AbortController();
-  const report = (final = { status: "running" }) => api({
-    action: "progress", id: task.id, progress: { runner, ...activity.snapshot(), ...final },
-  });
+  const report = (final = { status: "running" }) => {
+    const snapshot = activity.snapshot();
+    return api({ action: "progress", id: task.id, progress: { runner, ...snapshot, ...final,
+      nativeRun: snapshot.nativeRun && { ...snapshot.nativeRun, resourceSample, resourceLimits: limits.limits },
+    } });
+  };
 
   async function keepAlive() {
     while (!finished) {
       try {
+        resourceSample = await collectResourceSample(name, scriptName) ?? resourceSample;
         const progress = await report();
         if (!progress || progress.cancelRequested) cancelled = true;
         if (progress) lastAccepted = Date.now();
@@ -294,13 +368,10 @@ async function runTask(task, source, status) {
       }
       if (cancelled || stopping) {
         cancelled = true;
-        await runDocker(["rm", "-f", name]);
+        await runDocker(["rm", "-f", name, scriptName]);
         return;
       }
-      const reply = await api({ action: "poll", runner, ...status, claim: false, usage: !usageProbe, readProjectWork: !projectWorkProbe }).catch(() => null);
-      if (reply?.usage?.length) {
-        usageProbe = reportUsage(reply.usage).catch(() => {}).finally(() => { usageProbe = undefined; });
-      }
+      const reply = await api({ action: "poll", runner, ...status, claim: false, readProjectWork: !projectWorkProbe }).catch(() => null);
       if (reply?.projectWork) {
         projectWorkProbe = reportProjectWork(reply.projectWork).catch(() => {}).finally(() => { projectWorkProbe = undefined; });
       }
@@ -314,17 +385,27 @@ async function runTask(task, source, status) {
   try {
     result = await executeTask(task, source, activity, (step) => {
       if (cancelled || stopping) return { code: 1 };
-      return runContainer(config, {
+      return runContainer(limits, {
         ...step, name, onLine: step.onLine && ((line) => {
           const mismatch = activity.sessionMismatch();
           step.onLine(line);
-          if (!mismatch && activity.sessionMismatch()) void runDocker(["rm", "-f", name]).catch(() => {});
-        }), command: ["timeout", "--kill-after=5s", `${config.seconds}s`, ...step.command],
+          if (!step.planning && !mismatch && activity.sessionMismatch()) void runDocker(["rm", "-f", name]).catch(() => {});
+        }), command: ["timeout", "--kill-after=5s", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`, ...step.command],
       });
-    }, () => cancelled || stopping, report);
+    }, () => cancelled || stopping, report, async (step) => {
+      if (cancelled || stopping || Date.now() >= deadline || helperBusy) return { code: 124 };
+      helperBusy = true;
+      try {
+        return await runContainer(limits.helper ?? limits, {
+          ...step, name: scriptName,
+          command: ["timeout", "--kill-after=2s", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`, ...step.command],
+        });
+      } finally { helperBusy = false; }
+    });
   } catch {
     result = { status: "failed", error: "O executor Docker não conseguiu iniciar a tarefa." };
   } finally {
+    if (helperBusy) await runDocker(["rm", "-f", scriptName]).catch(() => {});
     finished = true;
     monitor.abort();
     await heartbeats.catch(() => {});
@@ -337,13 +418,13 @@ async function runTask(task, source, status) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await report(final);
-      await Promise.all([usageProbe, projectWorkProbe]);
+      await projectWorkProbe;
       return;
     } catch {
       await sleep(1000);
     }
   }
-  await Promise.all([usageProbe, projectWorkProbe]);
+  await projectWorkProbe;
   console.error("O DevBrain não recebeu o resultado final da tarefa.");
 }
 
@@ -357,7 +438,7 @@ async function reportUsage(requests) {
 }
 
 async function reportProjectWork(work) {
-  const outcome = await runProjectWork(work, config);
+  const outcome = await runProjectWork(work, config, sendDownload);
   for (let attempt = 0; attempt < 3; attempt++) {
     try { await api({ action: "projectWorkResult", id: work.id, runner, outcome }); return; } catch { await sleep(1000); }
   }
@@ -390,8 +471,13 @@ async function main() {
   }
   process.on("SIGTERM", () => { stopping = true; });
   process.on("SIGINT", () => { stopping = true; });
-  const ping = await runDocker(["info", "--format", "{{.ServerVersion}}"]);
+  const ping = await runDocker(["info", "--format", "{{.NCPU}} {{.MemTotal}}"]);
   if (ping.code !== 0) throw new Error("Docker indisponível para o executor.");
+  const [cpuCount, memoryBytes] = ping.stdout.trim().split(/\s+/).map(Number);
+  const capacity = { cpuCount, memoryMiB: Math.floor(memoryBytes / 1_048_576) };
+  if (!Number.isSafeInteger(cpuCount) || cpuCount < 1 || !Number.isSafeInteger(capacity.memoryMiB) || capacity.memoryMiB < 128) {
+    throw new Error("Docker não informou a capacidade da VPS.");
+  }
   const inspection = await runDocker(["image", "inspect", "devbrain-agents-cli:local", "--format", "{{.Id}}"]);
   if (inspection.code !== 0) throw new Error("Construa a imagem cli antes de iniciar o executor.");
   const sandbox = await runDocker(["network", "inspect", "devbrain-agents-sandbox", "--format", '{{.Internal}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}']);
@@ -405,6 +491,24 @@ async function main() {
 
   let agents = { codex: false, claude: false };
   let checkedAt = 0;
+  let activeAllocation;
+  const collectHost = createHostMonitor(capacity, defaultAllocation(config, capacity));
+  let collecting = false;
+  const sampleHost = async () => {
+    if (collecting || stopping) return;
+    collecting = true;
+    try {
+      const sample = await collectHost();
+      if (sample) await api({ action: "hostSample", sample: { ...sample, activeAllocation } });
+    } catch (error) {
+      console.error("Monitor da VPS:", error.message);
+    } finally {
+      collecting = false;
+    }
+  };
+  const hostTimer = setInterval(sampleHost, 12_000);
+  hostTimer.unref();
+  void sampleHost();
   while (!stopping) {
     try {
       const sources = await availableProjects();
@@ -413,7 +517,7 @@ async function main() {
         agents = { codex, claude };
         checkedAt = Date.now();
       }
-      const status = { agents, projects: [...sources.keys()], github: true, workspace: true, projectWork: true, taskDiff: true, taskContext: true, nativeSessions: true, publicationDrafts: true, namedBranches: true, staticReview: true };
+      const status = { agents, projects: [...sources.keys()], github: true, workspace: true, projectWork: true, repositoryFiles: true, taskDiff: true, taskContext: true, nativeSessions: true, publicationDrafts: true, namedBranches: true, executionV2: true, staticReview: true, hostMonitoring: true };
       const { task, connection, githubWork, usage, projectWork } = await api({ action: "poll", runner, ...status, claim: !stopping, connections: true, usage: !stopping });
       if (connection) {
         await runConnection({ request: connection, config, api, runner, status, isStopping: () => stopping });
@@ -424,14 +528,22 @@ async function main() {
         await runGithubWork({ work: githubWork, api, runner, status, isStopping: () => stopping });
       } else if (projectWork) {
         await withHeartbeat(() => reportProjectWork(projectWork), status);
+        continue;
       } else if (task) {
-        await runTask(task, sources.get(task.project), status);
+        const limits = taskConfig(config, task.vpsSettings, task.allocation, capacity);
+        activeAllocation = limits.limits;
+        try {
+          await runTask(task, sources.get(task.project), status, limits);
+        } finally {
+          activeAllocation = undefined;
+        }
       }
     } catch (error) {
       console.error("Executor VPS:", error.message);
     }
     if (!stopping) await sleep(pollMs);
   }
+  clearInterval(hostTimer);
 }
 
 await main().catch((error) => {

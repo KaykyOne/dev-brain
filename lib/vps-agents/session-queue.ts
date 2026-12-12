@@ -62,7 +62,7 @@ export async function queueNativeFollowUp(ownerId: string, id: string, input: {
     if (issue) return fail(issue);
     const [session] = await tx.select().from(vpsTaskSessions)
       .where(and(eq(vpsTaskSessions.taskId, id), eq(vpsTaskSessions.status, "active"))).limit(1);
-    if (!session?.nativeId) return fail("Esta tarefa não tem sessão nativa disponível. Use Nova conversa com contexto.");
+    if (!session || (!session.nativeId && !(task.vpsSettings && task.status === "failed"))) return fail("Esta tarefa não tem sessão nativa disponível. Use Nova conversa com contexto.");
     if (input.sessionId && input.sessionId !== session.id) return fail("A sessão ativa mudou. Atualize a tarefa para continuar.");
     if (input.agent && input.agent !== session.agent) return fail("Use Nova conversa com contexto para trocar de agente.");
     if (session.agent === "codex" && incompatibleVpsCodexModel(input.model)) return fail("Escolha um modelo Codex compatível com o modo sem terminal.");

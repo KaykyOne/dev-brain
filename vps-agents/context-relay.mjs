@@ -36,6 +36,7 @@ export async function startContextRelay(call) {
   try {
     await chmod(directory, 0o755);
     await copyFile(new URL("./context-stdio.mjs", import.meta.url), join(directory, "stdio.mjs"));
+    await copyFile(new URL("./session-meter.mjs", import.meta.url), join(directory, "meter.mjs"));
     await copyFile(new URL("./context-workspace.mjs", import.meta.url), join(directory, "context-workspace.mjs"));
     await new Promise((resolve, reject) => {
       server.once("error", reject);

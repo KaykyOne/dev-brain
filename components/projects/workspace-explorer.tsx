@@ -1,17 +1,18 @@
 "use client";
 
-import { ChevronDown, ChevronRight, FileCode2, Folder, FolderGit2, FolderOpen, LoaderCircle } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, FileCode2, Folder, FolderGit2, FolderOpen, LoaderCircle } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
 import { apiUrl } from "@/lib/api-url";
+import { formatStorageSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { pollProjectWork } from "@/lib/vps-agents/project-work-client";
+import { pollProjectWork, projectDownloadUrl } from "@/lib/vps-agents/project-work-client";
 
 type Repository = { id: string; folder: string; repository: string; branch: string; issue: string | null };
 type Entry = { name: string; directory: boolean };
 type DirectoryState = { entries?: Entry[]; loading?: boolean; truncated?: boolean; error?: string };
-type Preview = { path: string; text?: string; error?: string };
+type Preview = { path: string; download: string; text?: string; error?: string };
 
 function readRepository(bindingId: string, path: string, action: "file" | "tree", signal: AbortSignal) {
   return pollProjectWork({ action, bindingId, path }, signal);
@@ -30,8 +31,8 @@ function sharedFolders(files: string[]) {
   return folders;
 }
 
-export function WorkspaceExplorer({ projectId, slug, repos, files, workerIssue }: {
-  projectId: string; slug: string; repos: Repository[]; files: string[]; workerIssue: string | null;
+export function WorkspaceExplorer({ projectId, slug, repos, files, workerIssue, repositoryFiles }: {
+  projectId: string; slug: string; repos: Repository[]; files: string[]; workerIssue: string | null; repositoryFiles: boolean;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [directories, setDirectories] = useState<Record<string, DirectoryState>>({});
@@ -68,7 +69,9 @@ export function WorkspaceExplorer({ projectId, slug, repos, files, workerIssue }
     const controller = new AbortController();
     activeFile.current = controller;
     const full = repo ? `${repo.folder}/${path}` : path;
-    setPreview({ path: full });
+    const sharedUrl = apiUrl("/api/agents/workspace-files?" + new URLSearchParams({ projectId, path }));
+    const selected = { path: full, download: repo ? (repositoryFiles ? projectDownloadUrl({ bindingId: repo.id, path }) : "") : sharedUrl };
+    setPreview(selected);
     try {
       let value: string;
       if (repo) {
@@ -76,8 +79,7 @@ export function WorkspaceExplorer({ projectId, slug, repos, files, workerIssue }
         if (result.type !== "file") throw new Error("Arquivo indisponível.");
         value = result.text;
       } else {
-        const params = new URLSearchParams({ projectId, path });
-        const response = await fetch(apiUrl(`/api/agents/workspace-files?${params}`), { signal: controller.signal });
+        const response = await fetch(sharedUrl, { signal: controller.signal });
         if (!response.ok) throw new Error("Arquivo compartilhado indisponível.");
         const bytes = await response.arrayBuffer();
         if (bytes.byteLength > 256 * 1024) throw new Error("Arquivo acima de 256 KiB.");
@@ -86,9 +88,9 @@ export function WorkspaceExplorer({ projectId, slug, repos, files, workerIssue }
           value = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         } catch { throw new Error("Prévia disponível para arquivos de texto UTF-8."); }
       }
-      if (!controller.signal.aborted) setPreview({ path: full, text: value });
+      if (!controller.signal.aborted) setPreview({ ...selected, text: value });
     } catch (error) {
-      if (!controller.signal.aborted) setPreview({ path: full, error: error instanceof Error ? error.message : "Arquivo indisponível." });
+      if (!controller.signal.aborted) setPreview({ ...selected, error: error instanceof Error ? error.message : "Arquivo indisponível." });
     }
   }
 
@@ -139,7 +141,7 @@ export function WorkspaceExplorer({ projectId, slug, repos, files, workerIssue }
         <aside className="min-w-0 border-b bg-muted/30 md:border-r md:border-b-0" aria-label="Pastas e repositórios">
           <div className="flex justify-between gap-2 border-b px-3 py-2.5 text-xs">
             <h2 className="font-semibold">Explorador</h2>
-            <Link href={`/settings/github?project=${encodeURIComponent(slug)}`} className="text-muted-foreground underline-offset-4 hover:underline">Vínculos GitHub</Link>
+            <Link href={`/settings/github?project=${encodeURIComponent(slug)}`} className="text-muted-foreground underline-offset-4 hover:underline">Gerenciar repositórios</Link>
           </div>
           <div className="max-h-72 overflow-y-auto py-2 text-sm md:h-[60vh] md:max-h-none">
             {workerIssue && repos.length > 0 && <p className="px-3 pb-2 text-xs text-muted-foreground">{workerIssue}</p>}
@@ -155,7 +157,8 @@ export function WorkspaceExplorer({ projectId, slug, repos, files, workerIssue }
                     <FolderGit2 className="size-4 shrink-0 text-sky-500" />
                     <span className="truncate font-medium">{repo.folder}</span>
                   </button>
-                  <p className="truncate pr-2 pl-10 pb-1 text-xs text-muted-foreground">{repo.repository} · {repo.branch}</p>
+                  <p className="truncate pr-2 pl-10 text-xs text-muted-foreground">{repo.repository}{repo.branch && " · " + repo.branch}</p>
+                  {!repo.issue && repositoryFiles && <RepositorySize bindingId={repo.id} />}
                   {expanded[key] && contents(key, "", 1, repo)}
                 </div>
               );
@@ -167,7 +170,9 @@ export function WorkspaceExplorer({ projectId, slug, repos, files, workerIssue }
         <section className="min-w-0" aria-label="Prévia de arquivo">
           <div className="flex min-h-9 min-w-0 items-center justify-between gap-3 border-b px-3 py-2 text-xs">
             <span className="truncate font-mono" title={preview?.path}>{preview?.path ?? "Prévia"}</span>
-            <span className="shrink-0 text-muted-foreground">Somente leitura</span>
+            {preview?.download && <a href={preview.download} download className="inline-flex shrink-0 items-center gap-1 font-medium underline-offset-4 hover:underline">
+              <Download className="size-3.5" /> Baixar arquivo
+            </a>}
           </div>
           {preview?.text !== undefined ? (
             <pre className="h-[60vh] overflow-auto py-3 text-sm leading-6" tabIndex={0} aria-label={preview.path}>
@@ -188,4 +193,18 @@ export function WorkspaceExplorer({ projectId, slug, repos, files, workerIssue }
       </div>
     </div>
   );
+}
+
+function RepositorySize({ bindingId }: { bindingId: string }) {
+  const [size, setSize] = useState<number | null>();
+  useEffect(() => {
+    const request = new AbortController();
+    void pollProjectWork({ action: "size", bindingId, path: "" }, request.signal).then((result) => {
+      if (!request.signal.aborted) setSize(result.type === "size" ? result.bytes : null);
+    }).catch(() => { if (!request.signal.aborted) setSize(null); });
+    return () => request.abort();
+  }, [bindingId]);
+  return <p className="pr-2 pl-10 pb-1 text-xs text-muted-foreground">
+    {size === undefined ? "Medindo tamanho…" : size === null ? "Tamanho indisponível" : formatStorageSize(size) + " na VPS"}
+  </p>;
 }

@@ -1,30 +1,34 @@
-<!-- BEGIN:nextjs-agent-rules -->
+## Contexto do projeto devbrain — uso OBRIGATÓRIO do MCP `devbrain`
 
-## This is NOT the Next.js you know
+> **Regra inegociável:** neste projeto, a **primeira ação de toda sessão** é carregar o contexto pelo MCP `devbrain`.
+> Isso **não é opcional**: vale para qualquer task, grande ou pequena, e não pode ser substituído por cópias locais,
+> pelo código nem pela sua memória.
 
-This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+O contexto do projeto (regras, skills, visão geral, tasks e notas) está no servidor MCP **`devbrain`**, no
+repositório de contexto **`devbrain`**. Ele é a **fonte da verdade**.
 
-This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+**Projeto no DevBrain: `devbrain`.** Passe `project: "devbrain"` em **toda** chamada de ferramenta do `devbrain`
+(exceto `list_projects` e `create_project`). Nunca leia nem grave o contexto de outro projeto.
 
-<!-- END:nextjs-agent-rules -->
+### Antes de qualquer task (sempre, nesta ordem)
 
-<!-- BEGIN:nextjs-agent-feedback -->
+1. Chame `read_context_file` com `README.md`: é o índice, que diz quando carregar cada arquivo.
+2. Leia com `read_context_file` tudo que o índice marca como obrigatório: os arquivos de `skills/` e o `00-base.md`.
+3. Chame `list_skills` e, para cada skill cuja descrição combine com a task, chame `get_skill`.
+4. Conforme o assunto da task, carregue os arquivos que o índice indicar.
 
-## Report Next.js feedback
+Não responda perguntas sobre o projeto nem altere código antes de concluir esses passos. Na sua primeira resposta,
+**liste os arquivos de contexto que você leu**, para que o usuário confirme que o MCP foi usado.
+Se o contexto e o código divergirem, o código vence: avise o usuário.
 
-The project owner enabled `experimental.agentFeedback`, authorizing this feedback pass. When enabled, `next dev` writes this block and restores it if removed. Commit `AGENTS.md` with your work to keep the tree clean.
+### Durante e depois da task
 
-During the current user request, retain anonymized facts as feedback candidates for meaningful or recurring Next.js issues:
+- Registre o que aprender com `write_context_file`: a task em `tasks/` e cada descoberta em `notas/AAAA-MM-DD-assunto.md`.
+  Cada gravação vira um commit local no repositório de contexto; não existe push.
+- Para consultar o histórico, use `repo_log`. Para sugerir mudanças que dependem de revisão, use `propose_change`.
 
-- Crashes, hangs, OOMs, or unexpected slowness
-- Incorrect behavior, output, errors, or diagnostics
-- Missing, unclear, or conflicting documentation
-- Unexpected CLI, codemod, Skill, or upgrade behavior and non-obvious workarounds
+### Se o MCP não estiver disponível
 
-Continue the current user request without reporting immediately. Ignore routine debugging and unverified changes. Never retain code, logs, paths, URLs, secrets, personal information, or project-specific data.
-
-Keep a qualifying candidate through the reporting pass even if you resolve or work around it. A successful fix changes the report outcome; it does not erase the friction that qualified it.
-
-Before the final response, run one reporting pass. If candidates remain, from this file's directory run `node node_modules/next/dist/bin/next internal agent-feedback-instructions` once without piping or truncating its output. Follow its output or error guidance. If a network sandbox blocks it, retry with network access; if it still returns no output, continue normally.
-
-<!-- END:nextjs-agent-feedback -->
+Se o servidor `devbrain` não aparecer, o projeto `devbrain` estiver desativado ou uma chamada falhar,
+**pare e avise o usuário** antes de continuar. Não improvise o contexto. Só prossiga sem o MCP se o usuário autorizar
+de forma explícita, e diga que está sem contexto.

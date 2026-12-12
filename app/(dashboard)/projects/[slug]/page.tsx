@@ -2,6 +2,8 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import Link from "next/link";
 
+import { VpsSettingsForm } from "@/components/agents/vps-settings-form";
+import { defaultVpsSettings } from "@/lib/validations/vps-execution";
 import { WorkspaceExplorer } from "@/components/projects/workspace-explorer";
 import { ProjectActiveToggle } from "@/components/projects/project-active-toggle";
 import { DeleteProjectDialog } from "@/components/projects/delete-project-dialog";
@@ -132,6 +134,7 @@ export default async function ProjectPage({ params, searchParams }: PageProps<"/
         </TabsContent>
 
         <TabsContent value="settings" className="space-y-8 pt-4">
+          {showExplorer && <VpsSettingsForm slug={slug} initial={project.vpsSettings ?? defaultVpsSettings} />}
           <Link href={`/settings/github?project=${project.slug}`} className="text-sm font-medium underline underline-offset-4">Gerenciar espaço de trabalho dos agentes</Link>
           <ProjectForm
             project={{
@@ -268,5 +271,6 @@ async function ExplorerTab({ ownerId, projectId, slug }: { ownerId: string; proj
   }));
   const workerIssue = !worker.online ? "O executor da VPS está offline."
     : !worker.projectWork ? "Atualize o executor da VPS para abrir os arquivos dos repositórios." : null;
-  return <WorkspaceExplorer projectId={projectId} slug={slug} repos={repos} files={files.map(({ path }) => path)} workerIssue={workerIssue} />;
+  return <WorkspaceExplorer projectId={projectId} slug={slug} repos={repos} files={files.map(({ path }) => path)}
+    workerIssue={workerIssue} repositoryFiles={worker.online && worker.repositoryFiles} />;
 }

@@ -39,6 +39,9 @@ export type TaskPatch = z.infer<typeof taskPatchSchema>;
 
 export const projectWorkResultSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tree"), entries: z.array(entry).max(1000), truncated: z.boolean() }),
+  z.object({ type: z.literal("taskTree"), entries: z.array(entry.extend({ size: z.int().nonnegative().optional() })).max(1000), truncated: z.boolean() }),
+  z.object({ type: z.literal("size"), bytes: z.int().nonnegative() }),
+  z.object({ type: z.enum(["download", "taskDownload"]) }),
   z.object({ type: z.literal("file"), text: z.string().max(262_144) }),
   taskDiffSchema,
   taskPatchSchema,
@@ -47,6 +50,9 @@ export const projectWorkResultSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("published"), publishSha: z.string().regex(/^[a-f0-9]{40}$/).optional(), url: z.url().refine((url) => /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url)) }),
 ]);
 export type ProjectWorkResult = z.infer<typeof projectWorkResultSchema>;
+
+export const repositoryFilePath = z.string().max(4096).refine((path) => !path || path.split("/").every((part) =>
+  part && !/^\.{1,2}$|^\.git$/i.test(part) && !/[\x00-\x1f\x7f]/.test(part)));
 
 export const projectWorkWorkerAction = z.object({
   action: z.literal("projectWorkResult"),

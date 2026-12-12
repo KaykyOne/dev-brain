@@ -30,6 +30,8 @@ export function createActivity(run) {
   let mismatch = false;
   let model;
   let usage;
+  let meteredUsage;
+  let planningUsage;
   let promptChars;
 
   function identify(id) {
@@ -53,6 +55,11 @@ export function createActivity(run) {
     let output;
     try { output = JSON.parse(line); } catch { return; }
     if (!output || typeof output !== "object") return;
+
+    if (output.type === "devbrain.usage") {
+      meteredUsage = tokenUsage(output.usage, agent);
+      return;
+    }
 
     if (agent === "codex") {
       if (output.type === "thread.started") identify(output.thread_id);
@@ -100,6 +107,8 @@ export function createActivity(run) {
 
   return {
     onLine,
+    usage: () => meteredUsage ?? usage,
+    setPlanningUsage: (value) => { planningUsage = value; },
     tool: (text) => event(text, "tool"),
     setPhase(next, text) { phase = next; detail = text; event(text); },
     failed: () => failed,
@@ -110,7 +119,7 @@ export function createActivity(run) {
     setPromptChars: (length) => { promptChars = length; },
     snapshot: () => ({
       activity: { phase, detail, updatedAt: Date.now(), phases: [], events }, logTail,
-      ...(run ? { nativeRun: { id: run.id, nativeId: mismatch ? undefined : nativeId, model, usage, promptChars } } : {}),
+      ...(run ? { nativeRun: { id: run.id, nativeId: mismatch ? undefined : nativeId, model, usage: meteredUsage ?? usage, planningUsage, promptChars } } : {}),
     }),
   };
 }

@@ -59,11 +59,16 @@ export function TaskRunHistory({ taskId, result, logs, currentLog }: {
                 <td className="px-3 py-3 whitespace-nowrap">{run.finishedAt ? formatDuration(run.finishedAt.getTime() - run.startedAt.getTime()) : "Em execução"}</td>
                 <td className="px-3 py-3 whitespace-nowrap">
                   {run.usage ? `${number.format(run.usage.input)} / ${number.format(run.usage.output)}` : "—"}
+                  {run.planningUsage && <span className="block text-xs text-muted-foreground">
+                    Plano: {number.format(run.planningUsage.input)} / {number.format(run.planningUsage.output)}
+                  </span>}
                   {run.promptChars != null && <span className="block text-xs text-muted-foreground">{number.format(run.promptChars)} caracteres enviados</span>}
                 </td>
                 <td className="px-3 py-3">
                   <Link className="whitespace-nowrap underline underline-offset-4"
                     href={`/agents/${taskId}?section=logs&page=${result.page}&run=${run.id}`}>Ver log</Link>
+                  <Link className="ml-3 whitespace-nowrap underline underline-offset-4"
+                    href={`/agents/${taskId}?section=consumo&run=${run.id}`}>Consumo</Link>
                 </td>
               </tr>
             ))}

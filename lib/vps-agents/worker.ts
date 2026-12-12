@@ -24,10 +24,10 @@ export async function authenticateVpsWorker(request: Request) {
   return owner ?? null;
 }
 
-export async function recordVpsWorkerStatus(ownerId: string, agents: Record<TaskAgentId, boolean>, projects: string[], workspace: boolean, projectWork: boolean, followUps: boolean, staticReview: boolean) {
-  const heartbeatAt = new Date();
-  await db.insert(vpsAgentWorkers).values({ ownerId, agents, projects, workspace, projectWork, followUps, staticReview, heartbeatAt })
-    .onConflictDoUpdate({ target: vpsAgentWorkers.ownerId, set: { agents, projects, workspace, projectWork, followUps, staticReview, heartbeatAt } });
+export async function recordVpsWorkerStatus(ownerId: string, agents: Record<TaskAgentId, boolean>, projects: string[], workspace: boolean, projectWork: boolean, followUps: boolean, staticReview: boolean, repositoryFiles: boolean) {
+  const status = { agents, projects, workspace, projectWork, followUps, staticReview, repositoryFiles, heartbeatAt: new Date() };
+  await db.insert(vpsAgentWorkers).values({ ownerId, ...status })
+    .onConflictDoUpdate({ target: vpsAgentWorkers.ownerId, set: status });
 }
 
 export async function getVpsWorkerStatus(ownerId: string) {
@@ -39,6 +39,7 @@ export async function getVpsWorkerStatus(ownerId: string) {
     projects: worker?.projects ?? [],
     workspace: worker?.workspace ?? false,
     projectWork: worker?.projectWork ?? false,
+    repositoryFiles: worker?.repositoryFiles ?? false,
     followUps: worker?.followUps ?? false,
     staticReview: worker?.staticReview ?? false,
   };

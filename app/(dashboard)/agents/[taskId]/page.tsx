@@ -7,6 +7,7 @@ import { z } from "zod";
 
 import { TaskArtifacts } from "@/components/agents/task-artifacts";
 import { InterruptVpsTask, RefreshVpsTasks, VpsTaskDuration } from "@/components/agents/task-controls";
+import { TaskResources } from "@/components/agents/task-resources";
 import { TaskRunHistory, TaskUsage } from "@/components/agents/task-history";
 import { ActiveConversation, TaskSessions } from "@/components/agents/task-sessions";
 import { MarkdownPreview } from "@/components/markdown/markdown-preview";
@@ -16,7 +17,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { getCurrentUser } from "@/lib/auth/dal";
 import { formatDateTime } from "@/lib/format";
 import { getTask, type TaskView } from "@/lib/tasks/service";
-import { listVpsRuns, listVpsSessions, readVpsRunLog, readVpsSession, sumVpsUsage } from "@/lib/vps-agents/history";
+import { githubProjectBindings } from "@/lib/vps-agents/github";
+import { listVpsRuns, listVpsSessions, readVpsRunLog, readVpsRunResources, readVpsSession, sumVpsUsage } from "@/lib/vps-agents/history";
 import { listTaskPublications } from "@/lib/vps-agents/project-work";
 import { getVpsTaskAvailability } from "@/lib/vps-agents/projects";
 import { getVpsWorkerStatus } from "@/lib/vps-agents/worker";
@@ -62,7 +64,8 @@ async function TaskWorkspace({ params, searchParams }: PageProps<"/agents/[taskI
       <div className="flex flex-wrap items-center gap-3 text-sm">
         <span className="flex items-center gap-1.5">
           <StatusIcon status={task.status} />
-          {task.status === "done" && !task.committed ? "Concluída sem alterações" : STATUS_META[task.status].label}
+          {task.status === "failed" && task.error?.startsWith("Orçamento de tokens atingido") ? "Pausada por orçamento"
+            : task.status === "done" && !task.committed ? "Concluída sem alterações" : STATUS_META[task.status].label}
           {task.status === "running" && task.startedAt && <VpsTaskDuration startedAt={task.startedAt} />}
         </span>
         <AgentBadge agent={task.agent} />
@@ -91,9 +94,13 @@ async function TaskSection({ ownerId, task, section, query, busy }: {
   const taskId = task.id;
   if (section === "geral") return <TaskOverview task={task} />;
   if (section === "artefatos") {
-    const [worker, publications] = await Promise.all([getVpsWorkerStatus(ownerId), listTaskPublications(ownerId, taskId)]);
+    const [worker, publications, bindings] = await Promise.all([
+      getVpsWorkerStatus(ownerId), listTaskPublications(ownerId, taskId), githubProjectBindings(ownerId, true),
+    ]);
     const issue = !worker.online ? "Executor da VPS offline." : !worker.projectWork ? "Atualize o executor da VPS." : undefined;
-    return <TaskArtifacts task={task} publications={publications} workerIssue={issue} />;
+    return <TaskArtifacts task={task} publications={publications} workerIssue={issue}
+      filesIssue={issue ?? (!worker.repositoryFiles ? "Atualize o executor da VPS para baixar arquivos." : undefined)}
+      publishingBindings={bindings.filter(({ profileId }) => profileId).map(({ id }) => id)} />;
   }
   if (section === "execucoes" || section === "logs") {
     const page = typeof query.page === "string" && /^[1-9]\d{0,8}$/.test(query.page) ? Number(query.page) : 1;
@@ -104,8 +111,21 @@ async function TaskSection({ ownerId, task, section, query, busy }: {
     return <TaskRunHistory taskId={taskId} result={history} logs={section === "logs"} currentLog={currentLog} />;
   }
   if (section === "consumo") {
-    const [sessions, rows] = await Promise.all([listVpsSessions(ownerId, taskId), sumVpsUsage(ownerId, taskId)]);
-    return <TaskUsage rows={rows} sessions={sessions} />;
+    const [sessions, rows, history] = await Promise.all([listVpsSessions(ownerId, taskId), sumVpsUsage(ownerId, taskId), listVpsRuns(ownerId, taskId, 1)]);
+    const runId = z.uuid().safeParse(query.run).data ?? history.runs[0]?.id;
+    const resource = runId ? await readVpsRunResources(ownerId, taskId, runId) : undefined;
+    return (
+      <>
+        <div className="grid gap-3 rounded-lg border p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-medium">CPU e memória da execução</h3>
+            <Link className="text-sm underline underline-offset-4" href={`/agents/${taskId}?section=execucoes`}>Escolher execução</Link>
+          </div>
+          <TaskResources samples={resource?.samples ?? []} limits={resource?.limits ?? null} />
+        </div>
+        <TaskUsage rows={rows} sessions={sessions} />
+      </>
+    );
   }
 
   const [sessions, { worker, projects }] = await Promise.all([listVpsSessions(ownerId, taskId), getVpsTaskAvailability(ownerId)]);
@@ -129,7 +149,7 @@ async function TaskSection({ ownerId, task, section, query, busy }: {
 
   const detail = active ? await readVpsSession(ownerId, taskId, active.id) : null;
   const issue = commonIssue ?? (compacting ? "O DeepSeek está preparando a próxima conversa."
-    : !active?.nativeId ? "Use Nova conversa com contexto na aba Sessões para retomar esta tarefa."
+    : !active?.nativeId && !(task.vpsSettings && task.status === "failed" && active?.status === "active") ? "Use Nova conversa com contexto na aba Sessões para retomar esta tarefa."
     : !worker.agents[active.agent] ? "Reconecte o agente na aba Conexões." : undefined);
   return <ActiveConversation task={task} session={active} detail={detail} connected={worker.agents} issue={issue} />;
 }
@@ -137,7 +157,8 @@ async function TaskSection({ ownerId, task, section, query, busy }: {
 function TaskOverview({ task }: { task: TaskView }) {
   const fields = [
     ["Criada em", formatDateTime(task.createdAt)],
-    ["Modelo", task.execModel ?? "Padrão da CLI"],
+    ["Modelo de execução", task.execModel ?? "Padrão da CLI"],
+    ...(task.planFirst ? [["Modelo de raciocínio", task.planModel ?? "Padrão da CLI"]] : []),
     ["Branch base", task.baseBranch ?? "Padrão do repositório"],
     ["Última execução", task.startedAt ? formatDateTime(task.startedAt) : "Aguardando"],
   ];

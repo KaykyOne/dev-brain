@@ -1,0 +1,15 @@
+[package]
+name = "gravador-reunioes"
+version = "0.4.0"
+edition = "2024"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+libloading = "0.8"
+serde_json = "1"
+url = "2"
+whisper-rs = "0.16"
+
+[profile.release]
+strip = true

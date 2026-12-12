@@ -1,5 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
+import { defaultVpsSettings } from "@/lib/validations/vps-execution";
 import { z } from "zod";
 
 import { db } from "@/db";
@@ -18,6 +19,8 @@ import { claimGithubWork, githubProjectBindings, githubWorkerAction, groupGithub
 import { claimProjectWork, completeProjectWork } from "@/lib/vps-agents/project-work";
 import { claimAgentUsage, completeAgentUsage } from "@/lib/vps-agents/usage";
 import { readWorkspaceFiles, workspaceProjectsWithFiles } from "@/lib/vps-agents/workspace-files";
+import { getVpsAllocation, recordVpsHostSample } from "@/lib/vps-agents/host";
+import { vpsHostSampleSchema } from "@/lib/validations/vps-host";
 import { authenticateVpsWorker, recordVpsWorkerStatus } from "@/lib/vps-agents/worker";
 
 const schema = z.discriminatedUnion("action", [
@@ -32,10 +35,13 @@ const schema = z.discriminatedUnion("action", [
     workspace: z.boolean().optional(),
     usage: z.boolean().optional(),
     projectWork: z.boolean().optional(),
+    repositoryFiles: z.boolean().optional(),
     taskDiff: z.boolean().optional(),
     taskContext: z.boolean().optional(),
     nativeSessions: z.boolean().optional(),
     publicationDrafts: z.boolean().optional(),
+    executionV2: z.boolean().optional(),
+    hostMonitoring: z.boolean().optional(),
     namedBranches: z.boolean().optional(),
     staticReview: z.boolean().optional(),
     readProjectWork: z.boolean().optional(),
@@ -46,6 +52,7 @@ const schema = z.discriminatedUnion("action", [
   agentUsageWorkerAction,
   projectWorkWorkerAction,
   workerContextAction,
+  z.object({ action: z.literal("hostSample"), sample: vpsHostSampleSchema }),
 ]);
 
 export async function POST(request: Request) {
@@ -55,6 +62,10 @@ export async function POST(request: Request) {
   const parsed = schema.safeParse(await readJson(request));
   if (!parsed.success) return jsonError(400, "Dados inválidos.");
   const input = parsed.data;
+  if (input.action === "hostSample") {
+    await recordVpsHostSample(owner.id, input.sample);
+    return NextResponse.json({ ok: true });
+  }
   if (input.action === "taskContext") {
     const context = await taskContext(owner.id, input);
     return context ? NextResponse.json(context) : jsonError(409, "Contexto da tarefa indisponível.");
@@ -84,7 +95,8 @@ export async function POST(request: Request) {
   const unsupported = new Set(input.workspace ? [] : (await workspaceProjectsWithFiles(owner.id)).map(({ slug }) => slug));
   const groups = groupGithubBindings(bindings);
   const github = input.github
-    ? [...groups].filter(([slug, items]) => !unsupported.has(slug) && items.every(isReadyGithubProject)
+    ? [...groups].filter(([slug, items]) => !unsupported.has(slug) && items.every((item) =>
+      isReadyGithubProject(item) && (item.profileId || input.repositoryFiles))
       && (input.workspace || items.length === 1))
     : [];
   const projects = [...new Set([
@@ -92,7 +104,8 @@ export async function POST(request: Request) {
     ...github.map(([slug]) => slug),
   ])];
   const agents = TASK_AGENTS.filter((agent) => input.agents[agent]);
-  await recordVpsWorkerStatus(owner.id, input.agents, projects, !!input.workspace, !!input.projectWork, !!input.nativeSessions, !!input.staticReview);
+  await recordVpsWorkerStatus(owner.id, input.agents, projects, !!input.workspace, !!input.projectWork,
+    !!input.nativeSessions, !!input.staticReview, !!input.repositoryFiles);
   if (input.claim && input.connections) {
     const connection = await claimConnection(owner.id, input.runner);
     if (connection) return NextResponse.json({ task: null, connection });
@@ -102,24 +115,27 @@ export async function POST(request: Request) {
     if (usage.length) return NextResponse.json({ task: null, usage });
   }
   if (input.claim && input.github) {
-    const githubWork = await claimGithubWork(owner.id, input.runner);
+    const githubWork = await claimGithubWork(owner.id, input.runner, !!input.repositoryFiles);
     if (githubWork) return NextResponse.json({ task: null, githubWork });
   }
   if (input.projectWork && (input.claim || input.readProjectWork)) {
-    const projectWork = await claimProjectWork(owner.id, input.runner, !input.claim, !!input.taskDiff, !!input.namedBranches);
+    const projectWork = await claimProjectWork(owner.id, input.runner, !input.claim, !!input.taskDiff, !!input.namedBranches, !!input.repositoryFiles);
     if (projectWork) return NextResponse.json({ task: null, projectWork });
   }
-  const task = input.claim && input.staticReview && input.nativeSessions && projects.length && agents.length
-    ? await claimNextTask(owner.id, projects, input.runner, "vps", agents, true, true, !!input.publicationDrafts)
-    : null;
+  if (!(input.claim && input.staticReview && input.nativeSessions && input.hostMonitoring && projects.length && agents.length)) {
+    return NextResponse.json({ task: null });
+  }
+  const allocation = await getVpsAllocation(owner.id);
+  const task = await claimNextTask(owner.id, projects, input.runner, "vps", agents, true, true, !!input.publicationDrafts, !!input.executionV2);
   if (!task) return NextResponse.json({ task: null });
   const { id, agent, project, nativeRun } = task;
   const resuming = !!nativeRun?.nativeId;
-  const [settings] = resuming ? [] : await db.select({ prompt: projectTable.vpsPrompt }).from(projectTable)
+  const [settings] = await db.select({ prompt: projectTable.vpsPrompt, execution: projectTable.vpsSettings }).from(projectTable)
     .where(and(eq(projectTable.ownerId, owner.id), eq(projectTable.slug, project))).limit(1);
   const repos = github.find(([slug]) => slug === project)?.[1] ?? [];
   const workspace = input.workspace ? { repos, files: task.vpsWorkspace ? [] : await readWorkspaceFiles(owner.id, project) } : undefined;
-  return NextResponse.json({ task: { id, agent, project, nativeRun, workspace, publicationDraft: task.publicationDraft, publicationRevision: task.publicationRevision,
+  return NextResponse.json({ task: { id, agent, project, nativeRun, workspace, allocation, vpsSettings: input.executionV2 ? (task.vpsSettings ?? settings?.execution ?? defaultVpsSettings) : undefined, planningModel: task.planFirst ? task.planModel : undefined,
+    plan: resuming ? undefined : task.plan, publicationDraft: task.publicationDraft, publicationRevision: task.publicationRevision,
     ...(resuming ? {} : { prompt: nativeRun?.context ? undefined : task.prompt, instructions: settings?.prompt || DEFAULT_VPS_PROMPT }),
     savedWorkspace: task.vpsWorkspace, vpsBranchName: task.vpsBranchName, resultBranch: task.resultBranch, changedRepositories: task.changedRepositories,
     context: input.taskContext === true, github: input.workspace ? undefined : repos[0] } });
